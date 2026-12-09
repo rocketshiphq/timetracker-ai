@@ -1,0 +1,24 @@
+{
+  "name": "timetracker-windows",
+  "productName": "Time Tracker",
+  "version": "1.3.2",
+  "description": "Time Tracker desktop app for Windows",
+  "author": "Time Tracker contributors",
+  "license": "MIT",
+  "private": true,
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test \"test/*.test.js\"",
+    "dist:win": "node scripts/prepare-organization.js && electron-builder --config electron-builder.config.js --win nsis --x64 --publish never",
+    "pack:win": "node scripts/prepare-organization.js && electron-builder --config electron-builder.config.js --win dir --x64 --publish never",
+    "prepare:org": "node scripts/prepare-organization.js"
+  },
+  "devDependencies": {
+    "electron": "^45.0.0",
+    "electron-builder": "^26.15.3"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.9"
+  }
+}

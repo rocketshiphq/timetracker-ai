@@ -1,0 +1,26 @@
+{
+  "organizationName": "Example Co",
+  "allowedEmailDomain": "example.com",
+  "defaultWorkspaceId": 1100001,
+  "defaultTimezone": "Europe/Madrid",
+  "apiBaseURL": "https://timetracker-api.example.com",
+  "webBaseURL": "https://portal.example.com/time-tracker",
+  "leaveURL": "https://portal.example.com/leave",
+  "mailFrom": "timetracker@example.com",
+  "portal": {
+    "name": "Example Portal",
+    "issuer": "https://portal.example.com",
+    "pathPrefixes": [
+      "/time-tracker",
+      "/tools/time-tracker"
+    ]
+  },
+  "gcp": {
+    "project": "example-timetracker",
+    "region": "us-central1",
+    "firestoreDatabase": "(default)"
+  },
+  "features": {
+    "leaveDeadlineReminders": true
+  }
+}

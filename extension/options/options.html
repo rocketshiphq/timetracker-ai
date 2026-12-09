@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Time Tracker Settings</title>
+<link rel="stylesheet" href="options.css">
+</head>
+<body>
+<main>
+<h1>Time Tracker settings</h1>
+<form id="form">
+  <fieldset>
+    <legend>Connection</legend>
+    <label>Server URL
+      <input id="serverUrl" type="url" required>
+    </label>
+    <label>API token
+      <input id="token" type="password" autocomplete="off" placeholder="Paste your token">
+    </label>
+    <p class="hint">In the web app, open Settings and select <strong>Connect Chrome extension</strong>. Paste the token here. Chrome stores it on this device only.</p>
+    <div class="actions"><button type="button" id="test">Test connection</button> <span id="test-result" role="status"></span></div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Idle detection</legend>
+    <label class="inline"><input id="idleEnabled" type="checkbox"> Ask what to do with idle time</label>
+    <label>Consider me idle after (minutes) <input id="idleMinutes" type="number" min="1" max="120" step="1"></label>
+  </fieldset>
+
+  <fieldset>
+    <legend>Reminders</legend>
+    <label class="inline"><input id="remindersEnabled" type="checkbox"> Remind me to track time when no timer is running</label>
+    <label>Every (minutes) <input id="remindersInterval" type="number" min="5" max="480" step="5"></label>
+    <div class="two">
+      <label>From <input id="remindersFrom" type="time"></label>
+      <label>To <input id="remindersTo" type="time"></label>
+    </div>
+    <div id="weekdays" class="days" role="group" aria-label="Weekdays"></div>
+  </fieldset>
+
+  <fieldset>
+    <legend>End of day</legend>
+    <label class="inline"><input id="stopAtDayEnd" type="checkbox"> Stop a running timer at the end of the day</label>
+    <label>Day ends at <input id="dayEndTime" type="time"></label>
+  </fieldset>
+
+  <fieldset>
+    <legend>Projects and integrations</legend>
+    <label>Default project
+      <select id="defaultProjectId"><option value="">No project</option></select>
+    </label>
+    <p class="hint">Timer buttons on other sites. ClickUp is on by default. The others ask the browser for access to that site only when you switch them on.</p>
+    <div id="integrations" class="integrations"></div>
+    <p id="integrations-status" class="hint" role="status"></p>
+  </fieldset>
+
+  <div class="actions"><button type="submit" class="primary">Save</button> <span id="saved" role="status"></span></div>
+</form>
+</main>
+<script type="module" src="options.js"></script>
+</body>
+</html>

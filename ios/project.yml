@@ -1,0 +1,142 @@
+# XcodeGen spec for the iPhone app + widget extension. Generate the project with:
+#   cd ios && scripts/generate.sh        (or: xcodegen generate)
+# TimeTracker.xcodeproj is generated and not checked in.
+# ${TT_BUNDLE_ID}, ${TT_TEAM_ID}, ${TT_API_BASE_URL} and ${TT_WEB_BASE_URL} are expanded by XcodeGen from the environment;
+# scripts/generate.sh exports them from the organization config (see scripts/org-env.sh).
+name: TimeTracker
+options:
+  bundleIdPrefix: ${TT_BUNDLE_ID}
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+  groupSortPosition: top
+
+settings:
+  base:
+    DEVELOPMENT_TEAM: ${TT_TEAM_ID}
+    # Referenced by Info.plist and the entitlements files as $(TT_...).
+    TT_BUNDLE_ID: ${TT_BUNDLE_ID}
+    TT_API_BASE_URL: ${TT_API_BASE_URL}
+    TT_WEB_BASE_URL: ${TT_WEB_BASE_URL}
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    # Build number: bumped by scripts/testflight.sh (must increase for every upload).
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+    SWIFT_EMIT_LOC_STRINGS: NO
+    DEAD_CODE_STRIPPING: YES
+
+packages:
+  # The Mac app's package; only its TimeTrackerCore library (Foundation-only models, API client, offline queue,
+  # reminders, durations) is linked, so iPhone and Mac share one implementation.
+  TimeTracker:
+    path: ../mac
+
+targets:
+  TimeTracker:
+    type: application
+    platform: iOS
+    sources:
+      - path: TimeTracker
+      - path: Shared
+    dependencies:
+      - package: TimeTracker
+        product: TimeTrackerCore
+      - target: TimeTrackerWidgets
+    info:
+      path: TimeTracker/Info.plist
+      properties:
+        CFBundleDisplayName: Time Tracker
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        ITSAppUsesNonExemptEncryption: false
+        NSSupportsLiveActivities: true
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        CFBundleURLTypes:
+          - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
+            CFBundleURLSchemes: [timetracker]
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        TTAppGroup: group.$(TT_BUNDLE_ID)
+        TTKeychainService: $(TT_BUNDLE_ID)
+        TTAPIBaseURL: $(TT_API_BASE_URL)
+        TTWebBaseURL: $(TT_WEB_BASE_URL)
+    entitlements:
+      path: TimeTracker/TimeTracker.entitlements
+      properties:
+        com.apple.security.application-groups: [group.$(TT_BUNDLE_ID)]
+        keychain-access-groups: [$(AppIdentifierPrefix)$(TT_BUNDLE_ID)]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ${TT_BUNDLE_ID}
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        GENERATE_INFOPLIST_FILE: NO
+
+  TimeTrackerWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Widgets
+      - path: Shared
+    dependencies:
+      - package: TimeTracker
+        product: TimeTrackerCore
+      - sdk: SwiftUI.framework
+      - sdk: WidgetKit.framework
+    info:
+      path: Widgets/Info.plist
+      properties:
+        CFBundleDisplayName: Time Tracker
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+        TTAppGroup: group.$(TT_BUNDLE_ID)
+        TTKeychainService: $(TT_BUNDLE_ID)
+    entitlements:
+      path: Widgets/TimeTrackerWidgets.entitlements
+      properties:
+        com.apple.security.application-groups: [group.$(TT_BUNDLE_ID)]
+        keychain-access-groups: [$(AppIdentifierPrefix)$(TT_BUNDLE_ID)]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ${TT_BUNDLE_ID}.widgets
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+
+  TimeTrackerTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: TimeTracker
+      - package: TimeTracker
+        product: TimeTrackerCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ${TT_BUNDLE_ID}.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/TimeTracker.app/TimeTracker
+        BUNDLE_LOADER: $(TEST_HOST)
+
+schemes:
+  TimeTracker:
+    build:
+      targets:
+        TimeTracker: all
+        TimeTrackerWidgets: all
+    test:
+      targets: [TimeTrackerTests]
+    run:
+      config: Debug
+    archive:
+      config: Release

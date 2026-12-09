@@ -1,0 +1,42 @@
+{
+  "organizationName": "Example Co",
+  "allowedEmailDomain": "example.com",
+  "defaultWorkspaceId": 1100001,
+  "defaultTimezone": "Europe/London",
+  "apiBaseURL": "https://timetracker-api.example.com",
+  "webBaseURL": "https://timetracker.example.com",
+  "leaveURL": "",
+  "mailFrom": "timetracker@example.com",
+  "portal": {
+    "name": "",
+    "issuer": "",
+    "pathPrefixes": []
+  },
+  "gcp": {
+    "project": "example-timetracker",
+    "region": "us-central1",
+    "firestoreDatabase": "(default)"
+  },
+  "toggl": {
+    "workspaceId": null
+  },
+  "apple": {
+    "bundleId": "com.example.timetracker",
+    "teamId": "",
+    "appcastURL": "",
+    "sparklePublicKey": "",
+    "notaryProfile": "",
+    "ascIssuerId": "",
+    "notaryKeyId": "",
+    "copyright": "Copyright (c) Example Co"
+  },
+  "windows": {
+    "appId": "com.example.timetracker",
+    "updateURL": "",
+    "author": "Example Co",
+    "copyright": "Copyright (c) Example Co"
+  },
+  "android": {
+    "applicationId": "com.example.timetracker"
+  }
+}

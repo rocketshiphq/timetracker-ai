@@ -1,0 +1,1 @@
+{"idle_detection":true,"idle_minutes":7,"reminder_enabled":true,"reminder_interval_minutes":45,"reminder_from":"09:30","reminder_to":"18:00","reminder_weekdays":[1,2,3,4],"autotracker_rules":[{"keyword":"Figma","project_id":150000409,"description":"Design"}],"leave_dates":["2026-12-24"]}

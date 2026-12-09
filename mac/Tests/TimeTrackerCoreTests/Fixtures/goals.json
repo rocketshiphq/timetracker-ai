@@ -1,0 +1,1 @@
+[{"id":20000000001,"user_id":13100001,"workspace_id":1100001,"name":"Daily focus","target_seconds":14400,"recurrence":"daily","comparison":"more_than","project_ids":[],"tag_ids":[],"billable":null,"active":true,"at":"2026-10-21T22:45:41+00:00","period_start":"2026-10-22","tracked_seconds":7200,"progress_pct":50.0,"met":false}]

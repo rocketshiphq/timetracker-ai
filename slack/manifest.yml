@@ -1,0 +1,28 @@
+# Slack app manifest for Time Tracker's /timer slash command.
+# Render it with your organization's API URL first:  scripts/organization.py render slack/manifest.yml
+# Create at https://api.slack.com/apps -> Create New App -> From an app manifest -> your workspace,
+# paste the rendered manifest, review, Create. Then: Basic Information -> Signing Secret -> store it as the Secret Manager
+# secret `timetracker-slack-signing-secret` and redeploy (scripts/deploy.sh attaches it). Install to workspace.
+# The app only answers the person who typed the command (ephemeral replies); it never posts to channels.
+display_information:
+  name: Time Tracker
+  description: Start, stop and check your tracked time from Slack.
+  background_color: "#2b2b38"
+features:
+  bot_user:
+    display_name: Time Tracker
+    always_online: false
+  slash_commands:
+    - command: /timer
+      url: __API_BASE_URL__/tt/v1/slack/command
+      description: "start <task> [@project] | stop | status | today | link <token>"
+      usage_hint: "start Client call @Acme"
+      should_escape: false
+oauth_config:
+  scopes:
+    bot:
+      - commands
+settings:
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false

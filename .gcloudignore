@@ -1,0 +1,5 @@
+# Cloud Build uploads: everything Git would ignore, except the deployment's organization configuration.
+.gcloudignore
+.git
+#!include:.gitignore
+!organization.json

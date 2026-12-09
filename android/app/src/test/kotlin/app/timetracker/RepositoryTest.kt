@@ -1,0 +1,195 @@
+package app.timetracker
+
+import app.timetracker.data.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonPrimitive
+import org.junit.Assert.*
+import org.junit.Test
+import java.time.Instant
+
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+class RepositoryTest {
+    private val now = Instant.parse("2026-10-21T10:00:00Z")
+    private var clockNow = now
+
+    private fun repo(
+        api: FakeApi = FakeApi(), store: KeyValueStore = MemoryStore(),
+        creds: CredentialStore = MemoryCredentialStore(Credentials("http://x", "t")),
+    ) = TimeRepository(store, creds, { _, _ -> api }, CoroutineScope(Job()), clock = { clockNow }, autoFlush = false)
+
+    @Test fun refreshLoadsEverythingAndPicksWorkspace() = runTest {
+        val api = FakeApi().apply {
+            serverEntries += entry(1, "2026-10-20T09:00:00Z", "2026-10-20T10:00:00Z")
+            serverEntries += entry(2, "2026-10-21T09:00:00Z", null, "running")
+        }
+        val r = repo(api)
+        assertTrue(r.refresh())
+        val s = r.state.value
+        assertEquals(1L, s.workspaceId); assertEquals("Demo Member", s.user?.displayName)
+        assertEquals(2, s.entries.size); assertEquals("running", s.running?.description)
+        assertEquals("Alpha", s.project(10)?.name); assertEquals("Acme", s.clientName(s.project(10)))
+        assertEquals(2, s.tags.size); assertNotNull(s.lastSyncAt)
+    }
+
+    @Test fun startTimerOfflineThenReplays() = runTest {
+        val api = FakeApi(); val r = repo(api); r.refresh()
+        api.offline = true
+        val e = r.startTimer("deep work", projectId = 10, tagIds = listOf(1), billable = true)
+        assertTrue(e.id < 0)
+        assertEquals(e.id, r.state.value.running?.id); assertEquals(1, r.state.value.pending)
+        assertTrue(r.flush() is ReplayOutcome.Offline)
+        assertEquals(1, r.state.value.pending); assertTrue(r.state.value.offline)
+
+        api.offline = false
+        assertEquals(ReplayOutcome.Synced(1), r.flush())
+        assertEquals(0, r.state.value.pending)
+        val server = api.serverEntries.single()
+        assertEquals("deep work", server.description); assertEquals(10L, server.projectId); assertEquals(listOf(1L), server.tagIds)
+        assertEquals(server.id, r.state.value.running?.id) // temp id swapped for the server id
+    }
+
+    @Test fun startAndStopWhileOfflineSendsSingleCompletedEntry() = runTest {
+        val api = FakeApi(); val r = repo(api); r.refresh()
+        api.offline = true
+        r.startTimer("quick")
+        clockNow = now.plusSeconds(300)
+        val stopped = r.stopTimer()!!
+        assertEquals(clockNow, stopped.stop); assertNull(r.state.value.running)
+        assertEquals(1, r.queue.count) // stop folded into the unsent create
+        api.offline = false; api.calls.clear()
+        r.flush()
+        assertEquals(listOf("create:quick"), api.calls)
+        assertEquals(clockNow, api.serverEntries.single().stop)
+    }
+
+    @Test fun startingStopsRunningEntryAtNewStart() = runTest {
+        val api = FakeApi().apply { serverEntries += entry(1, "2026-10-21T09:00:00Z", null, "first") }
+        val r = repo(api); r.refresh()
+        r.startTimer("second", start = now)
+        val s = r.state.value
+        assertEquals("second", s.running?.description)
+        assertEquals(now, s.entries.first { it.id == 1L }.stop)
+        r.flush()
+        assertEquals(listOf("stop:1", "create:second"), api.calls.filter { it.startsWith("stop") || it.startsWith("create") })
+        assertEquals(now, api.serverEntries.first { it.id == 1L }.stop)
+    }
+
+    @Test fun continueCopiesFields() = runTest {
+        val api = FakeApi().apply { serverEntries += entry(1, projectId = 10, billable = true, tagIds = listOf(2), description = "again") }
+        val r = repo(api); r.refresh()
+        val e = r.continueEntry(r.state.value.entries.first())
+        assertEquals("again", e.description); assertEquals(10L, e.projectId); assertTrue(e.billable); assertEquals(listOf(2L), e.tagIds)
+    }
+
+    @Test fun editSendsBaseAndAppliesLocally() = runTest {
+        val api = FakeApi().apply { serverEntries += entry(1, description = "old", projectId = 10) }
+        val r = repo(api); r.refresh()
+        r.updateEntry(1, EntryPatch(description = "new", clearProject = true))
+        assertEquals("new", r.state.value.entries.single().description); assertNull(r.state.value.entries.single().projectId)
+        r.flush()
+        val base = api.updateBases.single()!!
+        assertEquals(JsonPrimitive("old"), base["description"]); assertEquals(JsonPrimitive(10L), base["project_id"])
+        assertEquals("new", api.serverEntries.single().description)
+    }
+
+    @Test fun deleteAndManualEntry() = runTest {
+        val api = FakeApi().apply { serverEntries += entry(1) }
+        val r = repo(api); r.refresh()
+        r.deleteEntry(1)
+        assertTrue(r.state.value.entries.isEmpty())
+        val m = r.addManual("back-dated", 10, emptyList(), false, now.minusSeconds(86400 * 3), now.minusSeconds(86400 * 3 - 5400))
+        assertEquals(5400L, m.elapsedSeconds())
+        r.flush()
+        assertEquals(listOf("delete:1", "create:back-dated"), api.calls.filter { it.startsWith("delete") || it.startsWith("create") })
+        assertEquals("back-dated", api.serverEntries.single().description)
+    }
+
+    @Test fun manualEntryRejectsEndBeforeStart() = runTest {
+        val r = repo(); r.refresh()
+        assertThrows(IllegalArgumentException::class.java) { r.addManual("x", null, emptyList(), false, now, now.minusSeconds(5)) }
+    }
+
+    @Test fun refreshDoesNotClobberPendingLocalChanges() = runTest {
+        val api = FakeApi().apply { serverEntries += entry(1, description = "server") }
+        val r = repo(api); r.refresh()
+        api.offline = true
+        r.updateEntry(1, EntryPatch(description = "local edit"))
+        api.offline = false
+        // queue replays first during refresh, so the edit reaches the server and survives
+        assertTrue(r.refresh())
+        assertEquals("local edit", r.state.value.entries.single().description)
+        assertEquals("local edit", api.serverEntries.single().description)
+    }
+
+    @Test fun cachePersistsAcrossRestartAndWorksOffline() = runTest {
+        val store = MemoryStore(); val api = FakeApi().apply { serverEntries += entry(1, "2026-10-21T09:00:00Z", null, "cached") }
+        repo(api, store).refresh()
+        api.offline = true
+        val r2 = repo(api, store)
+        assertEquals("cached", r2.state.value.running?.description)
+        assertFalse(r2.refresh()); assertTrue(r2.state.value.offline)
+        assertEquals("cached", r2.state.value.running?.description) // still usable offline
+    }
+
+    @Test fun unauthorizedMarksAuthFailed() = runTest {
+        val api = FakeApi().apply { failWith = ApiException(ApiException.Kind.UNAUTHORIZED, 401, "x") }
+        val r = repo(api)
+        assertFalse(r.refresh()); assertTrue(r.state.value.authFailed)
+    }
+
+    @Test fun connectValidatesStoresAndDisconnectClears() = runTest {
+        val api = FakeApi(); val creds = MemoryCredentialStore()
+        val r = repo(api, creds = creds)
+        assertFalse(r.isConnected)
+        assertTrue(r.connect("ftp://bad", "t").isFailure)
+        assertTrue(r.connect("https://api.example.com/", " secret ").isSuccess)
+        assertEquals(Credentials("https://api.example.com", "secret"), creds.load())
+        assertTrue(r.state.value.connected); assertEquals(1L, r.state.value.workspaceId)
+        r.disconnect()
+        assertNull(creds.load()); assertFalse(r.state.value.connected); assertTrue(r.state.value.entries.isEmpty())
+    }
+
+    @Test fun connectFailureDoesNotStoreCredentials() = runTest {
+        val api = FakeApi().apply { failWith = ApiException(ApiException.Kind.UNAUTHORIZED, 403, "Incorrect username and/or password") }
+        val creds = MemoryCredentialStore(); val r = repo(api, creds = creds)
+        assertTrue(r.connect("https://api.example.com", "bad").isFailure)
+        assertNull(creds.load())
+    }
+
+    @Test fun favoritesAddStartRemove() = runTest {
+        val api = FakeApi().apply { serverEntries += entry(1, description = "fav me", projectId = 10) }
+        val r = repo(api); r.refresh()
+        assertTrue(r.addFavorite(r.state.value.entries.single()).isSuccess)
+        val f = r.state.value.favorites.single()
+        val started = r.startFavorite(f)
+        assertEquals("fav me", started.description); assertEquals(10L, started.projectId)
+        assertTrue(r.removeFavorite(f.favoriteId).isSuccess); assertTrue(r.state.value.favorites.isEmpty())
+        api.offline = true
+        assertTrue(r.addFavorite(r.state.value.entries.first { !it.isRunning }).isFailure)
+    }
+
+    @Test fun liveEventsMergeIntoState() = runTest {
+        val api = FakeApi().apply { serverEntries += entry(1, description = "a") }
+        val r = TimeRepository(MemoryStore(), MemoryCredentialStore(Credentials("http://x", "t")), { _, _ -> api }, backgroundScope, clock = { clockNow }, autoFlush = false)
+        r.refresh()
+        api.streamEvents = listOf(listOf(entry(1, description = "edited elsewhere"), entry(2, "2026-10-21T09:30:00Z", null, "from web")))
+        backgroundScope.launch { r.runLive() }
+        runCurrent()
+        assertEquals("from web", r.state.value.running?.description)
+        assertEquals("edited elsewhere", r.state.value.entries.first { it.id == 1L }.description)
+    }
+
+    @Test fun liveEventsDeleteEntries() = runTest {
+        val api = FakeApi().apply { serverEntries += entry(1) }
+        val r = TimeRepository(MemoryStore(), MemoryCredentialStore(Credentials("http://x", "t")), { _, _ -> api }, backgroundScope, clock = { clockNow }, autoFlush = false)
+        r.refresh()
+        api.streamEvents = listOf(listOf(entry(1).copy(serverDeletedAt = now)))
+        backgroundScope.launch { r.runLive() }
+        runCurrent()
+        assertTrue(r.state.value.entries.isEmpty())
+    }
+}

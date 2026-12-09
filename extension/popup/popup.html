@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Time Tracker</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<header>
+  <strong>Time Tracker</strong>
+  <span class="grow"></span>
+  <a id="web-link" href="#" target="_blank" rel="noreferrer">Open web app</a>
+  <a id="options-link" href="#">Settings</a>
+</header>
+
+<div id="setup" hidden>
+  <p>In the web app, go to Settings, select Connect Chrome extension and copy your token. Paste it in the extension settings, along with the server URL if it is not filled in.</p>
+  <button id="open-options" class="primary">Open settings</button>
+</div>
+<div id="error" role="alert" hidden></div>
+<div id="offline" role="status" hidden></div>
+
+<main id="main" hidden>
+  <section class="timer">
+    <div class="duration" id="duration" aria-live="off">0:00:00</div>
+    <div class="ac">
+      <input id="description" type="text" placeholder="What are you working on?" autocomplete="off" aria-label="Description">
+      <ul id="suggestions" role="listbox" hidden></ul>
+    </div>
+    <div class="row">
+      <div class="dd">
+        <button id="project-btn" type="button" class="chip" aria-haspopup="listbox"><span class="dot" id="project-dot"></span><span id="project-label">No project</span></button>
+        <div id="project-menu" class="menu" hidden>
+          <input id="project-search" type="text" placeholder="Search projects" aria-label="Search projects">
+          <ul id="project-list" role="listbox"></ul>
+        </div>
+      </div>
+      <div class="dd">
+        <button id="tags-btn" type="button" class="chip" aria-haspopup="listbox"><span id="tags-label">Tags</span></button>
+        <div id="tags-menu" class="menu" hidden>
+          <form id="create-tag-form">
+            <input id="new-tag" type="text" placeholder="New tag name" aria-label="New tag name" required>
+            <button id="create-tag" type="submit" class="chip">Create tag</button>
+          </form>
+          <ul id="tags-list"></ul>
+        </div>
+      </div>
+      <button id="billable-btn" type="button" class="chip" aria-pressed="false" title="Billable">$</button>
+    </div>
+    <button id="toggle" class="primary big">Start</button>
+    <button id="start-another" type="button" class="chip" hidden>Start another timer</button>
+  </section>
+
+  <section id="running-section" hidden>
+    <div class="today-head">Running timers</div>
+    <ul id="active-timers"></ul>
+  </section>
+  <section>
+    <div class="today-head"><span>Today</span><span id="today-total">0:00:00</span></div>
+    <ul id="entries"></ul>
+    <p id="empty" class="muted" hidden>No entries yet today.</p>
+  </section>
+  <section id="site" class="site" hidden>
+    <label class="inline"><input id="site-toggle" type="checkbox"> <span id="site-label">Show button on this site</span></label>
+    <p id="site-note" class="muted" hidden></p>
+  </section>
+</main>
+<script type="module" src="popup.js"></script>
+</body>
+</html>

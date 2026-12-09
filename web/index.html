@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta content="" name="tt-base-path">
+  <meta content="" name="tt-organization-name">
+  <meta content="" name="tt-portal-name">
+  <meta content="" name="tt-leave-url">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Time Tracker</title>
+  <meta name="theme-color" content="#0d1b3e">
+  <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+  <link rel="icon" href="/static/icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
+  <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="/static/css/tracker.css">
+  <link rel="stylesheet" href="/static/css/reports.css">
+  <link rel="stylesheet" href="/static/css/admin.css">
+</head>
+<body>
+  <a class="skip" href="#view">Skip to content</a>
+  <div class="workspace-shell" id="workspace-shell">
+    <aside class="sidebar" id="sidebar" hidden>
+      <a class="brand" href="/app/track" aria-label="Time Tracker"><span class="brand-mark" aria-hidden="true"></span><span>Time Tracker</span></a>
+      <nav id="nav" class="nav" aria-label="Main"></nav>
+    </aside>
+    <div class="workspace-content">
+      <header class="topbar" id="topbar" hidden>
+        <button id="sidebar-toggle" class="icon-btn" type="button" aria-label="Navigation" aria-controls="sidebar" aria-expanded="false"></button>
+        <span id="workspace-name" class="workspace-name"></span>
+        <button id="ws-switch" class="btn btn-ghost" type="button" aria-haspopup="menu" hidden></button>
+        <div class="topbar-right">
+          <span id="sync" class="sync" role="status" aria-live="polite"></span>
+          <button id="user-btn" class="btn btn-ghost" type="button" aria-haspopup="menu"></button>
+        </div>
+      </header>
+      <div id="banners"></div>
+      <main id="view" tabindex="-1"><div class="loading">Loading...</div></main>
+    </div>
+  </div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

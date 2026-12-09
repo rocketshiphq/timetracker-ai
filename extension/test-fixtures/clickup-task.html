@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Task fixture (mimics ClickUp task header)</title></head>
+<body>
+<!-- Static fixture that mimics the structure of a ClickUp task view. No ClickUp code or assets. -->
+<nav data-test="task-view-breadcrumb">
+  <a href="#">Acme Apps</a> / <a href="#">Q4 Folder</a> / <a href="#">Sprint 12</a>
+</nav>
+<div data-test="task-title">
+  <textarea data-test="task-title__input" id="title" rows="1" style="width:400px">Fix login redirect bug</textarea>
+</div>
+<p>Task description area.</p>
+<script>
+  // Simulate SPA behaviour: the header re-renders and the title is swapped after navigation.
+  window.rerender = () => {
+    const wrap = document.querySelector('[data-test="task-title"]');
+    const html = wrap.innerHTML.replace(/<button[^>]*data-tt-button[\s\S]*?<\/button>/g, ''); wrap.innerHTML = ''; setTimeout(() => { wrap.innerHTML = html; }, 100);
+  };
+</script>
+</body></html>

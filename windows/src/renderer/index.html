@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Time Tracker</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <header class="top">
+    <div class="brand"><span class="brand-mark"></span><span>Time Tracker</span></div>
+    <button id="syncPill" class="pill" title="Sync status" type="button">Synced</button>
+  </header>
+  <nav id="workspaceNav" class="workspace-nav" aria-label="Workspace" hidden>
+    <button id="navTimer" class="btn" aria-current="page" type="button">Timer</button>
+    <button id="btnReports" class="btn" title="Open reports in your browser" type="button">Reports ↗</button>
+    <button id="btnSettings" class="btn" type="button">Settings</button>
+  </nav>
+  <div id="banners"></div>
+
+  <!-- Connect -->
+  <main id="viewLogin" class="view" hidden>
+    <section class="card">
+      <h1>Connect your account</h1>
+      <button class="btn primary wide" id="workSignIn" type="button">Sign in with your work account</button>
+      <form id="workCodeForm" autocomplete="off" hidden>
+        <label for="workCode">Use a one-time code</label>
+        <p class="small muted">If the browser cannot open Time Tracker, paste the code from the approval page here.</p>
+        <input id="workCode" type="password" required spellcheck="false">
+        <button id="submitWorkCode" class="btn" type="submit">Sign in with code</button>
+      </form>
+      <div id="loginError" class="error" role="alert" hidden></div>
+      <p class="muted">Or connect using a personal API token from Time Tracker Settings.</p>
+      <form id="loginForm" autocomplete="off">
+        <label>Server URL
+          <input id="loginBase" type="url" placeholder="https://timetracker-api.example.com" required>
+        </label>
+        <label>API token
+          <input id="loginToken" type="password" placeholder="Paste your token" required spellcheck="false">
+        </label>
+        <button class="btn primary wide" id="loginBtn" type="submit">Connect</button>
+      </form>
+      <p class="small muted">The token is encrypted with Windows DPAPI and stays on this PC.</p>
+    </section>
+  </main>
+
+  <!-- Tracker -->
+  <main id="viewMain" class="view" hidden>
+    <section class="card timer" id="timerCard">
+      <div id="composer" class="timer-composer">
+        <div class="ac-wrap">
+          <input id="desc" type="text" placeholder="What are you working on?" autocomplete="off" spellcheck="true" aria-label="Description">
+          <ul id="ac" class="ac" role="listbox" hidden></ul>
+        </div>
+        <div class="row wrap">
+          <select id="proj" aria-label="Project"></select>
+          <details class="tagpick" id="tagPick"><summary id="tagSummary">Tags</summary><div id="tagList" class="taglist"></div><form id="newTagForm" class="row wrap"><input id="newTagName" aria-label="New tag name" placeholder="New tag name" maxlength="100" required><button class="btn small" type="submit">Create tag</button></form></details>
+        </div>
+        <div class="row between">
+          <div id="clock" class="clock mono" aria-live="off" title="Elapsed time of the latest running timer">0:00:00</div>
+          <button id="startStop" class="btn primary big" type="button">Start</button>
+        </div>
+      </div>
+      <button id="parallel" class="btn" hidden type="button">Start another timer</button>
+      <div id="activeTimers" hidden aria-label="Running timers"></div>
+      <div id="pomo" class="pomo" hidden></div>
+    </section>
+
+    <section class="daybar">
+      <div class="row">
+        <button id="dayPrev" class="icon-btn" aria-label="Previous day" type="button">‹</button>
+        <strong id="dayLabel">Today</strong>
+        <button id="dayNext" class="icon-btn" aria-label="Next day" type="button">›</button>
+      </div>
+      <div class="row">
+        <span class="muted small">Total</span> <strong id="dayTotal" class="mono">0:00:00</strong>
+        <button id="calendarToggle" class="btn small" aria-pressed="false" type="button">Calendar</button>
+        <button id="btnManual" class="btn small" type="button">+ Manual entry</button>
+      </div>
+    </section>
+
+    <section id="formWrap" class="card" hidden></section>
+    <section id="calendar" hidden aria-label="Day calendar">
+      <div class="row wrap">
+        <button class="btn small" id="zoomOut" type="button">Zoom out</button>
+        <button class="btn small" id="zoomIn" type="button">Zoom in</button>
+        <button class="btn small" id="splitTool" aria-pressed="false" type="button">Split entry</button>
+      </div>
+      <p class="small muted">Drag across empty time to add an entry.</p>
+      <div id="calendarScroll"><div id="timeline"></div></div>
+    </section>
+    <section id="list" class="list" aria-label="Time entries"></section>
+  </main>
+
+  <!-- Settings -->
+  <main id="viewSettings" class="view" hidden></main>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

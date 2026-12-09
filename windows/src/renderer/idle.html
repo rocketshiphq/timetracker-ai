@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'">
+<title>You were away</title><link rel="stylesheet" href="styles.css">
+<style>body{padding:16px} .opts{display:grid;gap:8px;margin-top:14px} .opts .btn{text-align:left;padding:9px 12px} .opts small{display:block;color:var(--muted)}</style></head>
+<body>
+<h1 id="title">You were away</h1>
+<p id="info" class="muted"></p>
+<div class="opts">
+  <button class="btn" data-a="keep">Keep idle time<small>Leave the timer running as it is.</small></button>
+  <button class="btn" data-a="discard">Discard idle time<small>Stop the timer when you went idle.</small></button>
+  <button class="btn" data-a="discardAndContinue">Discard idle time and continue<small>Stop at idle start, then start a new timer now.</small></button>
+  <button class="btn" data-a="startNewEntry">Add idle time as a new entry<small>Save the idle period as “… - Idle”, then continue.</small></button>
+</div>
+<script>
+/* global tt */
+const fmt = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+tt.onIdle((p) => {
+  const reasons = { inactivity: 'You were inactive', sleep: 'Your PC was asleep', screenLock: 'Your screen was locked' };
+  document.getElementById('info').textContent = `${reasons[p.reason] || 'You were away'} for ${tt.core.compact(Math.round((p.end - p.start) / 1000))} (${fmt(p.start)} to ${fmt(p.end)}) while “${p.description || 'no description'}” was running.`;
+});
+document.querySelectorAll('[data-a]').forEach((b) => b.addEventListener('click', () => tt.resolveIdle(b.dataset.a)));
+</script>
+</body></html>

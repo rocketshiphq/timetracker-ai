@@ -1,0 +1,21 @@
+:root { --bg: #fffdf9; --fg: #26211d; --muted: #7a7068; --line: #e8dfd6; --accent: #d4442e; --accent-fg: #fff; --card: #fff; }
+@media (prefers-color-scheme: dark) { :root { --bg: #1d1a18; --fg: #f1ebe5; --muted: #a39a91; --line: #3a3430; --accent: #ef6a54; --accent-fg: #1d1a18; --card: #262220; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 560px; margin: 0 auto; padding: 28px 16px 60px; }
+h1 { font-size: 20px; margin: 0 0 16px; }
+fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 16px; padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 10px; background: var(--card); }
+legend { font-weight: 600; padding: 0 6px; }
+label { display: flex; flex-direction: column; gap: 4px; }
+label.inline { flex-direction: row; align-items: center; gap: 8px; }
+input[type=url], input[type=password], input[type=number], input[type=time], select { padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; max-width: 100%; }
+input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.two { display: flex; gap: 16px; }
+.days { display: flex; gap: 6px; flex-wrap: wrap; }
+.days label { flex-direction: row; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 14px; padding: 3px 10px; }
+.hint { color: var(--muted); margin: 0; font-size: 12px; }
+button { padding: 7px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font: inherit; cursor: pointer; }
+button.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); font-weight: 600; }
+.actions { display: flex; align-items: center; gap: 12px; }
+
+.integrations { display: flex; flex-direction: column; gap: 6px; }

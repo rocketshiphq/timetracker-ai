@@ -1,0 +1,43 @@
+.DS_Store
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.env.*
+# REA evidence: large and/or contains real names, emails and Toggl's binaries
+research/evidence/
+# Migration state and reconciliation outputs contain personal data
+tools/state/
+reports/private/
+# Mac app
+mac/.build/
+mac/build/
+mac/dist/
+*.xcodeproj/xcuserdata/
+.swiftpm/
+# Extension builds
+extension/dist/
+node_modules/
+.venv-*/
+reports/private/
+# Android app
+android/.gradle/
+android/build/
+android/app/build/
+android/.kotlin/
+android/local.properties
+android/dist/
+android/*.jks
+android/.idea/
+
+# Windows app builds
+windows/dist/
+windows/node_modules/
+
+# Organization configuration: the private build tracks its copy with `git add -f`; self-hosters keep theirs local.
+/organization.json
+/organization.local.json
+# Generated at build time from the organization configuration
+windows/organization.json
+!.env.example
