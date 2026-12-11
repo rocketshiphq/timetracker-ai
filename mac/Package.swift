@@ -25,6 +25,7 @@ let package = Package(
                 .product(name: "Sparkle", package: "Sparkle"),
             ],
             path: "Sources/TimeTracker",
+            resources: [.copy("Fonts")],
             linkerSettings: [
                 // build.sh embeds Sparkle.framework in Contents/Frameworks.
                 .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),

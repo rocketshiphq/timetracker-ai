@@ -41,6 +41,7 @@ echo "==> Assembling $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp "$BIN_DIR/TimeTracker" "$APP/Contents/MacOS/TimeTracker"
+ditto "$BIN_DIR/TimeTracker_TimeTracker.bundle" "$APP/Contents/Resources/TimeTracker_TimeTracker.bundle"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 PB=/usr/libexec/PlistBuddy
 PLIST_OUT="$APP/Contents/Info.plist"

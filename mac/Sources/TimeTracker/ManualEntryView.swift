@@ -17,7 +17,7 @@ struct ManualEntryView: View {
 
     private var form: some View {
         Form {
-            Section(model.editingId == nil ? "New entry" : "Edit entry") {
+            Section {
                 TextField("Description", text: $model.description)
                 HStack {
                     Button { model.showProjects.toggle() } label: { ProjectLabel(store: store, projectId: model.projectId) }
@@ -44,15 +44,21 @@ struct ManualEntryView: View {
                 HStack {
                     Button("Set start to last stop time") { model.setStartToLastStop(store: store) }
                     Spacer()
-                    if let s = model.summary { Text(s).foregroundStyle(model.error == nil ? Color.secondary : Color.red).font(.caption) }
+                    if let summary = model.summary {
+                        Text(summary)
+                            .foregroundStyle(model.error == nil ? Color.secondary : Color.red)
+                            .font(model.resolved == nil ? TrackerTypography.caption : TrackerTypography.mono(11, relativeTo: .caption))
+                    }
                 }
-                if let e = model.error { Text(e).foregroundStyle(.red).font(.caption) }
+                if let e = model.error { Text(e).foregroundStyle(.red).font(TrackerTypography.caption) }
                 HStack {
                     if model.editingId != nil { Button("Cancel") { model.reset() } }
                     Spacer()
                     Button(model.editingId == nil ? "Add entry" : "Save changes") { Task { await model.save(store: store) } }
                         .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                 }
+            } header: {
+                Text(model.editingId == nil ? "New entry" : "Edit entry").font(TrackerTypography.sectionHeading)
             }
         }.formStyle(.grouped)
     }
@@ -74,11 +80,16 @@ struct ManualEntryView: View {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(e.description.isEmpty ? "(no description)" : e.description).lineLimit(1)
-                                    HStack(spacing: 4) { ProjectLabel(store: store, projectId: e.projectId); Text("·"); Text("\(timeText(e.start))–\(e.stop.map(timeText) ?? "running")") }
-                                        .font(.caption).foregroundStyle(.secondary)
+                                    HStack(spacing: 4) {
+                                        ProjectLabel(store: store, projectId: e.projectId)
+                                        Text("·")
+                                        Text("\(timeText(e.start))–\(e.stop.map(timeText) ?? "running")")
+                                            .font(TrackerTypography.mono(11, relativeTo: .caption))
+                                    }
+                                        .font(TrackerTypography.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Text(DurationFormat.hms(e.elapsed())).monospacedDigit()
+                                Text(DurationFormat.hms(e.elapsed())).font(TrackerTypography.mono())
                                 Button { model.load(e) } label: { Image(systemName: "pencil") }.buttonStyle(.borderless).help("Edit")
                                 Button(role: .destructive) { model.confirmDelete(e, store: store) } label: { Image(systemName: "trash") }.buttonStyle(.borderless).help("Delete")
                             }
@@ -86,9 +97,9 @@ struct ManualEntryView: View {
                         if items.isEmpty { Text("No entries").foregroundStyle(.secondary) }
                     } header: {
                         HStack {
-                            Text(day, format: .dateTime.weekday(.wide).day().month())
+                            Text(day, format: .dateTime.weekday(.wide).day().month()).font(TrackerTypography.sectionHeading)
                             Spacer()
-                            Text(DurationFormat.hm(store.daySeconds(on: day))).monospacedDigit()
+                            Text(DurationFormat.hm(store.daySeconds(on: day))).font(TrackerTypography.mono())
                         }
                     }
                 }

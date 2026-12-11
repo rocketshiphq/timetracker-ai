@@ -185,3 +185,41 @@ test('a split response arriving after switching accounts is ignored', async () =
   await pending;
   assert.deepEqual(c.s.entries, []);
 });
+
+test('autocomplete combines live entries with older history in the current workspace', async () => {
+  const srv = fakeServer();
+  const c = make(srv);
+  c.now = () => Date.parse('2026-12-10T12:00:00Z');
+  const recent = { id: 1, workspace_id: 7, description: 'Design review', start: '2026-12-01T10:00:00Z' };
+  c.s.entries = [recent, { ...recent, id: 2, description: 'Design deleted', server_deleted_at: '2026-12-03' }];
+  let requests = 0;
+  c.api.entries = async (start, end) => {
+    requests++;
+    assert.equal(start, '2026-08-12T12:00:00.000Z');
+    assert.equal(end, '2026-11-26T12:00:00.000Z');
+    const older = { ...recent, id: 3, description: 'design review ', start: '2026-11-03T10:00:00Z' };
+    return [older, { ...older, id: 4, description: 'Design notes' },
+      { ...older, id: 5, workspace_id: 8, description: 'Design from another workspace' }];
+  };
+  const titles = (results) => results.map((item) => item.description);
+  const [results, editing] = await Promise.all([
+    c.suggestEntryDescriptions('DES'), c.suggestEntryDescriptions('design n', 4),
+  ]);
+  assert.deepEqual(titles(results), ['Design review', 'Design notes']);
+  assert.deepEqual(titles(editing), []);
+  assert.equal(requests, 1);
+  c.s.online = false;
+  assert.deepEqual(titles(await c.suggestEntryDescriptions('des')), ['Design review']);
+  assert.equal(requests, 1);
+});
+
+test('autocomplete drops results that arrive after an account switch', async () => {
+  const c = make(fakeServer());
+  let resolve;
+  c.api.entries = () => new Promise((done) => { resolve = done; });
+  const suggestions = c.suggestEntryDescriptions('old');
+  c.api = fakeServer().api;
+  c.s.user = { id: 2 };
+  resolve([{ id: 1, workspace_id: 7, description: 'Old account entry' }]);
+  assert.deepEqual(await suggestions, []);
+});

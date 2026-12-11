@@ -1,9 +1,10 @@
 // The timer bar: description with autocomplete, project/tags, start/stop, manual mode.
+import { descriptionAutocomplete } from './description-autocomplete.js';
 import { h, icon, toastError, toast, debounce } from './ui.js';
 import { state, on } from './state.js';
 import { startTimer, stopTimer, updateEntry, createEntry, entriesList, latestStopMs, entryFields } from './data.js';
 import { secondsOf, startMs, suggestDescriptions, triggerToken, validateRange } from './entries.js';
-import { openProjectPicker, openTagPicker, projectChip, clockToMs, msToClockText, msToDay } from './components.js';
+import { openProjectPicker, openTagPicker, projectChip, clockInput, clockToMs, msToClockText, msToDay } from './components.js';
 import { formatDuration, parseDuration } from './duration.js';
 import { fmtDur } from './fmt.js';
 import { addDays, dayKey } from './time.js';
@@ -26,8 +27,8 @@ export function createTimerBar({ getDate = () => dayKey(Date.now(), state.tz), o
   // manual fields
   const field = (label, input) => h('label.tb-field', h('span.small.muted', label), input);
   const mDate = h('input.input.input-sm', { type: 'date', 'aria-label': 'Date' });
-  const mStart = h('input.input.input-sm.mono', { type: 'text', placeholder: 'Start', 'aria-label': 'Start time', inputmode: 'numeric', size: 7 });
-  const mEnd = h('input.input.input-sm.mono', { type: 'text', placeholder: 'End', 'aria-label': 'Stop time', inputmode: 'numeric', size: 7 });
+  const mStart = clockInput('input.input.input-sm.mono', { placeholder: 'Start', 'aria-label': 'Start time', inputmode: 'numeric', size: 7 });
+  const mEnd = clockInput('input.input.input-sm.mono', { placeholder: 'End', 'aria-label': 'Stop time', inputmode: 'numeric', size: 7 });
   const mDur = h('input.input.input-sm.mono', { type: 'text', placeholder: '0:00:00', 'aria-label': 'Duration', size: 8 });
   const lastStopBtn = h('button.btn.btn-sm.btn-ghost', { type: 'button', title: 'Set start to the stop time of your last entry' }, 'Last stop');
   const manualBox = h('div.tb-manual', field('Date', mDate), field('Start', mStart), field('End', mEnd), field('Duration', mDur), lastStopBtn);
@@ -76,10 +77,11 @@ export function createTimerBar({ getDate = () => dayKey(Date.now(), state.tz), o
     const clock = h('span.tb-clock', { 'aria-label': 'Elapsed time' });
     const stop = h('button.btn.btn-sm.btn-danger', { type: 'button', onclick: () => persist(true) }, icon('stop', 16), 'Stop');
     const project = h('span.tb-running-project');
+    const description = descriptionAutocomplete(input, { entry: () => row.entry,
+      onInput: () => { save.disabled = input.value.trim() === (row.entry.description || ''); } });
     const controls = h('form.tb-running-row', { onsubmit: (event) => { event.preventDefault(); return persist(false); } },
-      input, save, project, edit, clock, stop);
+      description, save, project, edit, clock, stop);
     const row = { entry, input, save, clock, stop, project, el: h('li', controls) };
-    input.addEventListener('input', () => { save.disabled = input.value.trim() === (row.entry.description || ''); });
     async function persist(stopping) {
       if (input.disabled) return;
       const stopAt = Date.now();

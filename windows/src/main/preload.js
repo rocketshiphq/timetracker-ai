@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('tt', {
   stop: (id) => call('timer:stop', id),
   createTag: (name) => call('tag:create', name),
   continueEntry: (id) => call('timer:continue', id),
+  suggestEntryDescriptions: (text, excludeId) => call('entry:suggest', text, excludeId),
   createEntry: (p) => call('entry:create', p),
   updateEntry: (id, patch) => call('entry:update', id, patch),
   splitEntry: (id, at) => call('entry:split', id, at),

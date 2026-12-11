@@ -1,9 +1,10 @@
 // Entry editors: time editor popover and the full entry editor used by the calendar.
+import { descriptionAutocomplete } from './description-autocomplete.js';
 import { h, popover, toast, toastError, icon, confirmDialog, dot } from './ui.js';
 import { state, projectById } from './state.js';
 import { updateEntry, deleteEntry, restoreEntry, duplicateEntry, splitEntry, iso } from './data.js';
 import { isRunning, startMs, validateRange } from './entries.js';
-import { openProjectPicker, openTagPicker, projectChip, clockToMs, msToClockText, msToDay } from './components.js';
+import { openProjectPicker, openTagPicker, projectChip, clockInput, clockToMs, msToClockText, msToDay } from './components.js';
 import { formatDuration, parseDuration } from './duration.js';
 import { fmtDur } from './fmt.js';
 import { addDays } from './time.js';
@@ -21,8 +22,8 @@ export function openTimeEditor(anchor, entry, onSaved) {
   const originalStart = msToClockText(s);
   const originalStop = running ? '' : msToClockText(e);
   const date = h('input.input', { type: 'date', value: originalDay, 'aria-label': 'Date', required: true });
-  const start = h('input.input', { type: 'text', value: originalStart, 'aria-label': 'Start time', inputmode: 'numeric' });
-  const stop = h('input.input', { type: 'text', value: originalStop, 'aria-label': 'Stop time', disabled: running, inputmode: 'numeric' });
+  const start = clockInput('input.input', { value: originalStart, 'aria-label': 'Start time', inputmode: 'numeric' });
+  const stop = clockInput('input.input', { value: originalStop, 'aria-label': 'Stop time', disabled: running, inputmode: 'numeric' });
   const dur = h('input.input', { type: 'text', value: running ? '' : formatDuration((e - s) / 1000), 'aria-label': 'Duration', disabled: running });
   const err = h('div.err-text', { role: 'alert' });
   let durationEdited = false;
@@ -94,14 +95,16 @@ export function openEntryEditor(anchor, entry, { onChange } = {}) {
   const render = () => {
     const e = state_entry();
     const desc = h('input.input', { type: 'text', value: e.description, placeholder: 'Description', 'aria-label': 'Description' });
-    desc.addEventListener('change', () => save({ description: desc.value.trim() }));
+    const saveDescription = () => save({ description: desc.value.trim() });
+    desc.addEventListener('change', saveDescription);
+    const description = descriptionAutocomplete(desc, { entry: () => e, onPick: saveDescription });
     const projBtn = h('div.row', projectChip(e, { clickable: true, onclick: (ev) => openProjectPicker(ev.currentTarget, { selectedId: e.project_id, onPick: (p) => save({ project_id: p.project_id, task_id: p.task_id }) }) }));
     const tagNames = (e.tag_ids || []).map((id) => (state.tags.find((t) => t.id === id) || {}).name).filter(Boolean);
     const tagBtn = h('button.btn.btn-sm', { type: 'button', onclick: (ev) => openTagPicker(ev.currentTarget, { selected: e.tag_ids || [], onChange: (ids) => save({ tag_ids: ids }) }) }, icon('tag', 14), tagNames.length ? tagNames.join(', ') : 'Tags');
     const times = h('button.btn.btn-sm', { type: 'button', onclick: (ev) => openTimeEditor(ev.currentTarget, state_entry(), () => { render(); onChange && onChange(); }) },
       icon('clock', 14), `${msToClockText(startMs(e))} - ${isRunning(e) ? 'now' : msToClockText(Date.parse(e.stop))}`);
     wrap.replaceChildren(
-      h('label.field', h('span.label', 'Description'), desc),
+      h('label.field', h('span.label', 'Description'), description),
       h('div.row', { style: { marginTop: '8px' } }, projBtn, tagBtn),
       h('div.row', { style: { marginTop: '8px' } }, times, h('span.mono', isRunning(e) ? 'running' : fmtDur(e.duration))),
       h('div.row.entry-editor-actions',
@@ -135,7 +138,7 @@ export async function splitDialogFor(e, onChange, pop, selectedMs) {
   const selected = Math.max(first, Math.min(last, Math.round((selectedMs ?? (start + stop) / 2) / 60000) * 60000));
   const { openDialog } = await import('./ui.js');
   const clock = msToClockText(selected);
-  const input = h('input.input', { type: 'text', value: clock, 'aria-label': 'Split at' });
+  const input = clockInput('input.input', { value: clock, 'aria-label': 'Split at' });
   const day = msToDay(selected);
   const date = h('input.input', { type: 'date', value: day, min: msToDay(first), max: msToDay(last), 'aria-label': 'Split date' });
   const err = h('div.err-text', { role: 'alert' });

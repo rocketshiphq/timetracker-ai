@@ -13,6 +13,8 @@ const config = {
   copyright: w.copyright || 'Copyright (c) Time Tracker contributors',
   directories: { output: 'dist', buildResources: 'build' },
   files: ['package.json', 'organization.json', 'src/**/*', 'assets/**/*', '!**/*.map'],
+  // Keep the same relative font URL from src/renderer in the checkout and in app.asar.
+  extraResources: [{ from: '../web/fonts', to: 'web/fonts' }],
   asar: true,
   compression: 'normal',
   protocols: [{ name: 'Time Tracker', schemes: ['timetracker'] }],

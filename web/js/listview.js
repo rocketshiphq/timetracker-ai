@@ -1,4 +1,5 @@
 // List view: entries grouped by day with inline editing, bulk actions and overlap warnings.
+import { descriptionAutocomplete } from './description-autocomplete.js';
 import { h, icon, iconButton, menu, toast, toastError, popover, confirmDialog, openDialog, emptyState, dot } from './ui.js';
 import { state, on } from './state.js';
 import { cache, entriesInRange, updateEntry, bulkPatch, bulkDelete, duplicateEntry, restoreEntry, deleteEntry, iso } from './data.js';
@@ -113,9 +114,14 @@ export function createListView(container, getRange, openManual) {
       const input = h('input.input.input-sm', { type: 'text', value: e.description, 'aria-label': 'Description' });
       let done = false;
       const finish = (save) => { if (done) return; done = true; if (save && input.value.trim() !== e.description) edit({ description: input.value.trim() }); else render(); };
-      input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') finish(true); if (ev.key === 'Escape') finish(false); });
+      const description = descriptionAutocomplete(input, { entry: () => e, onPick: () => finish(true) });
+      description.addEventListener('keydown', (ev) => {
+        if (ev.isComposing) return;
+        if (ev.key === 'Enter') finish(true);
+        if (ev.key === 'Escape') finish(false);
+      });
       input.addEventListener('blur', () => finish(true));
-      descWrap.replaceChildren(input); input.focus(); input.select();
+      descWrap.replaceChildren(description); input.focus(); input.select();
     }
     const tagNames = (e.tag_ids || []).map((id) => (state.tags.find((t) => t.id === id) || {}).name).filter(Boolean);
     const tagBtn = h('button.tags-btn', { type: 'button', title: 'Edit tags', 'aria-label': 'Edit tags', onclick: (ev) => openTagPicker(ev.currentTarget, { selected: e.tag_ids || [], onChange: (ids) => edit({ tag_ids: ids }) }) },

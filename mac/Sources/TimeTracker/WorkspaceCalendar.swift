@@ -59,7 +59,7 @@ struct WorkspaceCalendar: View {
                     ProgressView().controlSize(.small).accessibilityLabel("Saving entry")
                 } else if cached || history != nil {
                     Text(DurationFormat.hms(cached ? store.daySeconds(on: selectedDate) : history?.seconds ?? 0))
-                        .font(.callout.weight(.semibold)).monospacedDigit()
+                        .font(TrackerTypography.mono(12, relativeTo: .callout))
                         .accessibilityLabel("Total time")
                 }
             }
@@ -67,7 +67,7 @@ struct WorkspaceCalendar: View {
             .disabled(saving)
             if let editError {
                 HStack {
-                    Text(editError).foregroundStyle(.red).font(.callout)
+                    Text(editError).foregroundStyle(.red).font(TrackerTypography.callout)
                     Spacer()
                     Button("Open web app", action: commands.openWebApp).buttonStyle(.link)
                 }
@@ -250,7 +250,7 @@ private struct CalendarDayGrid: View {
             ForEach(hours, id: \.self) { hour in
                 HStack(alignment: .top, spacing: 6) {
                     Text(day.span.start.addingTimeInterval(Double(hour) * 3600), format: .dateTime.hour().minute())
-                        .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                        .font(TrackerTypography.mono(10, relativeTo: .caption2)).foregroundStyle(.secondary)
                         .lineLimit(1).frame(width: gutter - 6, alignment: .trailing)
                     Rectangle().fill(.quaternary).frame(height: 1)
                 }
@@ -300,8 +300,8 @@ private struct CalendarDayGrid: View {
             RoundedRectangle(cornerRadius: 5).strokeBorder(tint.opacity(0.55))
             HStack(spacing: 5) {
                 Capsule().fill(tint).frame(width: 3)
-                Text(title).font(.caption.weight(.semibold)).lineLimit(1)
-                if let project { Text(project.name).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
+                Text(title).font(TrackerTypography.captionSemibold).lineLimit(1)
+                if let project { Text(project.name).font(TrackerTypography.captionSmall).foregroundStyle(.secondary).lineLimit(1) }
                 Spacer(minLength: 0)
                 if entry.isRunning { Image(systemName: "record.circle").font(.caption2) }
             }
@@ -412,10 +412,10 @@ struct SplitEntrySheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Split entry").font(.headline)
+            Text("Split entry").font(TrackerTypography.heading)
             Text(entry.description.isEmpty ? "Untitled entry" : entry.description)
             DatePicker("Split at", selection: $minute, displayedComponents: [.date, .hourAndMinute])
-            if entry.isRunning { Text("The second part will keep running.").font(.callout) }
+            if entry.isRunning { Text("The second part will keep running.").font(TrackerTypography.callout) }
             if let error { Text(error).foregroundStyle(.red) }
             HStack {
                 Spacer()
@@ -449,7 +449,7 @@ private struct CalendarEntrySheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("New entry").font(.headline)
+            Text("New entry").font(TrackerTypography.heading)
             Text("\(span.start.formatted(.dateTime.weekday().month().day())) · \(timeText(span.start))–\(timeText(span.end))")
                 .foregroundStyle(.secondary)
             TextField("Description", text: $draft.description)
@@ -461,7 +461,7 @@ private struct CalendarEntrySheet: View {
                 Button(draft.tagIds.isEmpty ? "Tags" : "\(draft.tagIds.count) tags") { tagsOpen.toggle() }
                     .popover(isPresented: $tagsOpen) { TagPicker(store: store, selected: $draft.tagIds) }
             }
-            if let error { Text(error).foregroundStyle(.red).font(.callout) }
+            if let error { Text(error).foregroundStyle(.red).font(TrackerTypography.callout) }
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)

@@ -85,9 +85,9 @@ struct PopoverView: View {
                 .background(workspace ? workspaceAccent.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 7))
             VStack(alignment: .leading, spacing: 2) {
                 Text(workspace ? "Time Tracker" : (store.user?.displayName ?? "Time Tracker"))
-                    .font(workspace ? .title2.weight(.semibold) : .headline)
+                    .font(workspace ? TrackerTypography.title : TrackerTypography.heading)
                 if workspace, let name = store.user?.displayName {
-                    Text(name).font(.caption).foregroundStyle(.secondary)
+                    Text(name).font(TrackerTypography.caption).foregroundStyle(.secondary)
                 }
             }.lineLimit(1)
             Spacer()
@@ -113,9 +113,9 @@ struct PopoverView: View {
         } label: {
             HStack(spacing: 4) {
                 Circle().fill(syncColor).frame(width: 7, height: 7)
-                Text(store.syncState.label + (store.pendingCount > 0 ? " (\(store.pendingCount))" : "")).font(.caption)
-                if case .failed = store.syncState { Text("Retry").font(.caption).underline() }
-                else if store.syncState == .offline { Text("Retry").font(.caption).underline() }
+                Text(store.syncState.label + (store.pendingCount > 0 ? " (\(store.pendingCount))" : "")).font(TrackerTypography.caption)
+                if case .failed = store.syncState { Text("Retry").font(TrackerTypography.caption).underline() }
+                else if store.syncState == .offline { Text("Retry").font(TrackerTypography.caption).underline() }
             }
         }.buttonStyle(.plain).help(syncHelp)
     }
@@ -159,10 +159,10 @@ struct PopoverView: View {
     private var notConnected: some View {
         VStack(spacing: 10) {
             Image(systemName: "link.badge.plus").font(.largeTitle).foregroundStyle(.secondary)
-            Text("Connect to your Time Tracker").font(.headline)
+            Text("Connect to your Time Tracker").font(TrackerTypography.heading)
             Text(DesktopSignIn.isAvailable ? "Open Settings to sign in with your work account or connect using a personal API token."
                                            : "Open Settings to connect using your server URL and a personal API token.")
-                .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                .font(TrackerTypography.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
             HStack {
                 Button("Open Settings") { commands.openSettings() }.buttonStyle(.borderedProminent)
                 if store.webURL != nil { Button("Open web app") { commands.openWebApp() } }
@@ -177,7 +177,7 @@ struct PopoverView: View {
     private var timerCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             if store.needsReconnect {
-                Label("The token was rejected. Reconnect in Settings.", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.red)
+                Label("The token was rejected. Reconnect in Settings.", systemImage: "exclamationmark.triangle.fill").font(TrackerTypography.caption).foregroundStyle(.red)
             }
             if workspace {
                 HStack(spacing: 12) {
@@ -243,7 +243,7 @@ struct PopoverView: View {
         if !entries.isEmpty {
             Divider()
             Text(running == nil ? "Running timers" : "Other running timers")
-                .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                .font(TrackerTypography.captionSemibold).foregroundStyle(.secondary)
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(entries) { entry in entryRow(entry) }
@@ -267,8 +267,7 @@ struct PopoverView: View {
     private var elapsedClock: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             Text(running.map { DurationFormat.hms($0.elapsed(now: context.date)) } ?? "0:00:00")
-                .font(.system(size: workspace ? 23 : 30, weight: .semibold, design: .rounded))
-                .monospacedDigit()
+                .font(TrackerTypography.mono(workspace ? 23 : 30, relativeTo: .title))
                 .foregroundStyle(running == nil ? .secondary : .primary)
                 .fixedSize()
         }
@@ -303,7 +302,7 @@ struct PopoverView: View {
                             draft.description = e.description; draft.projectId = e.projectId; draft.tagIds = e.tagIds
                         } else { runningText = e.description; store.update(running!.id, patch: EntryPatch(description: e.description, projectId: e.projectId)) }
                     } label: {
-                        HStack { Text(e.description).lineLimit(1); Spacer(); ProjectLabel(store: store, projectId: e.projectId).font(.caption).foregroundStyle(.secondary) }
+                        HStack { Text(e.description).lineLimit(1); Spacer(); ProjectLabel(store: store, projectId: e.projectId).font(TrackerTypography.caption).foregroundStyle(.secondary) }
                             .padding(.vertical, 4).padding(.horizontal, 6).contentShape(Rectangle())
                     }.buttonStyle(.plain)
                 }
@@ -340,8 +339,8 @@ struct PopoverView: View {
             Image(systemName: "timer")
             switch pomodoro.phase {
             case .idle: Text("Pomodoro \(settings.data.pomodoroFocusMinutes)/\(settings.data.pomodoroBreakMinutes)")
-            case .focus: Text("Focus  \(mmss(pomodoro.remaining))").monospacedDigit()
-            case .onBreak: Text("Break  \(mmss(pomodoro.remaining))").monospacedDigit()
+            case .focus: Text("Focus  \(Text(mmss(pomodoro.remaining)).font(TrackerTypography.mono(12, relativeTo: .callout)))")
+            case .onBreak: Text("Break  \(Text(mmss(pomodoro.remaining)).font(TrackerTypography.mono(12, relativeTo: .callout)))")
             case .awaitingBreak: Text("Focus done")
             case .awaitingFocus: Text("Break done")
             }
@@ -352,14 +351,14 @@ struct PopoverView: View {
             case .awaitingFocus: Button("Start focus") { pomodoro.advance() }.controlSize(.small)
             default: Button("Skip") { pomodoro.advance() }.controlSize(.small); Button("Stop") { pomodoro.stop() }.controlSize(.small)
             }
-        }.font(.callout).padding(8).background(RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.6)))
+        }.font(TrackerTypography.callout).padding(8).background(RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.6)))
     }
 
     private func mmss(_ s: TimeInterval) -> String { String(format: "%d:%02d", Int(s) / 60, Int(s) % 60) }
 
     private var favoritesRow: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Favorites").font(.caption).foregroundStyle(.secondary)
+            Text("Favorites").font(TrackerTypography.caption).foregroundStyle(.secondary)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack {
                     ForEach(store.favorites) { f in
@@ -436,17 +435,17 @@ struct PopoverView: View {
 
     private func historyTotal(_ label: String, seconds: Int) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(DurationFormat.hms(seconds)).font(.headline).monospacedDigit()
+            Text(label).font(TrackerTypography.caption).foregroundStyle(.secondary)
+            Text(DurationFormat.hms(seconds)).font(TrackerTypography.mono(14, relativeTo: .headline))
         }
     }
 
     private func historyDay(_ day: Date, entries: [TTTimeEntry], seconds: Int, allowsEditing: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(day.formatted(.dateTime.weekday(.wide).month(.abbreviated).day())).font(.headline)
+                Text(day.formatted(.dateTime.weekday(.wide).month(.abbreviated).day())).font(TrackerTypography.heading)
                 Spacer()
-                Text(DurationFormat.hms(seconds)).font(.callout.weight(.semibold)).monospacedDigit()
+                Text(DurationFormat.hms(seconds)).font(TrackerTypography.mono(12, relativeTo: .callout))
             }.padding(10)
             .background(workspaceAccent.opacity(0.10))
 
@@ -468,15 +467,15 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 6) {
             TimelineView(.periodic(from: .now, by: 5)) { ctx in
                 HStack {
-                    Text("Today").font(.headline)
-                    Text(DurationFormat.hm(store.todaySeconds(now: ctx.date))).font(.headline).monospacedDigit()
+                    Text("Today").font(TrackerTypography.heading)
+                    Text(DurationFormat.hm(store.todaySeconds(now: ctx.date))).font(TrackerTypography.mono(14, relativeTo: .headline))
                     Spacer()
-                    Text("This week").font(.caption).foregroundStyle(.secondary)
-                    Text(DurationFormat.hm(store.weekSeconds(now: ctx.date))).font(.callout).monospacedDigit()
+                    Text("This week").font(TrackerTypography.caption).foregroundStyle(.secondary)
+                    Text(DurationFormat.hm(store.weekSeconds(now: ctx.date))).font(TrackerTypography.mono(12, relativeTo: .callout))
                 }
             }
             let today = store.entries(on: Date())
-            if today.isEmpty { Text("Nothing tracked yet today.").font(.callout).foregroundStyle(.secondary) }
+            if today.isEmpty { Text("Nothing tracked yet today.").font(TrackerTypography.callout).foregroundStyle(.secondary) }
             ForEach(today) { e in entryRow(e) }
         }
     }
@@ -489,14 +488,14 @@ struct PopoverView: View {
                 HStack(spacing: 4) {
                     ProjectLabel(store: store, projectId: e.projectId)
                     if e.isLocalOnly { Image(systemName: "icloud.slash").help("Saved on this Mac, waiting to sync") }
-                }.font(.caption).foregroundStyle(.secondary)
+                }.font(TrackerTypography.caption).foregroundStyle(.secondary)
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {
                 TimelineView(.periodic(from: .now, by: e.isRunning ? 1 : 3600)) { ctx in
-                    Text(DurationFormat.hms(e.elapsed(now: ctx.date))).monospacedDigit().font(.callout)
+                    Text(DurationFormat.hms(e.elapsed(now: ctx.date))).font(TrackerTypography.mono(12, relativeTo: .callout))
                 }
-                Text("\(timeText(e.start))–\(e.stop.map(timeText) ?? "now")").font(.caption2).foregroundStyle(.secondary)
+                Text("\(timeText(e.start))–\(e.stop.map(timeText) ?? "now")").font(TrackerTypography.mono(10, relativeTo: .caption2)).foregroundStyle(.secondary)
             }
             if workspace, allowsEditing {
                 Menu {
@@ -528,13 +527,13 @@ struct PopoverView: View {
 
     private var invitationsSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Shared with you").font(.headline)
+            Text("Shared with you").font(TrackerTypography.heading)
             ForEach(store.invitations) { inv in
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(inv.timeEntry.map { $0.description.isEmpty ? "(no description)" : $0.description } ?? "Shared entry").lineLimit(1)
                         Text("From \(inv.senderName ?? "a teammate")" + (inv.timeEntry.map { " · \(DurationFormat.compact($0.elapsed()))" } ?? ""))
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(TrackerTypography.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button("Accept") { store.respond(to: inv, accept: true) }.controlSize(.small).buttonStyle(.borderedProminent)
@@ -546,14 +545,14 @@ struct PopoverView: View {
 
     private var goalsSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Goals").font(.headline)
+            Text("Goals").font(TrackerTypography.heading)
             ForEach(store.goals) { g in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text(g.name).lineLimit(1)
-                        Text(g.recurrence == "weekly" ? "this week" : "today").font(.caption).foregroundStyle(.secondary)
+                        Text(g.recurrence == "weekly" ? "this week" : "today").font(TrackerTypography.caption).foregroundStyle(.secondary)
                         Spacer()
-                        Text("\(DurationFormat.hm(g.trackedSeconds)) / \(DurationFormat.hm(g.targetSeconds))").monospacedDigit().font(.callout)
+                        Text("\(DurationFormat.hm(g.trackedSeconds)) / \(DurationFormat.hm(g.targetSeconds))").font(TrackerTypography.mono(12, relativeTo: .callout))
                     }
                     ProgressView(value: g.fraction).tint(g.isLimit ? (g.met == false ? .red : .orange) : (g.met == true ? .green : .accentColor))
                 }
@@ -563,17 +562,17 @@ struct PopoverView: View {
 
     private var calendarSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Calendar").font(.headline)
+            Text("Calendar").font(TrackerTypography.heading)
             if !calendar.authorized {
                 Button("Allow calendar access") { commands.enableCalendar() }.controlSize(.small)
             } else if calendar.events.isEmpty {
-                Text("No events today.").font(.callout).foregroundStyle(.secondary)
+                Text("No events today.").font(TrackerTypography.callout).foregroundStyle(.secondary)
             }
             ForEach(calendar.events.prefix(8)) { ev in
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(ev.title).lineLimit(1)
-                        Text("\(timeText(ev.start))–\(timeText(ev.end))").font(.caption).foregroundStyle(.secondary)
+                        Text("\(timeText(ev.start))–\(timeText(ev.end))").font(TrackerTypography.mono(11, relativeTo: .caption)).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if ev.end > Date() {

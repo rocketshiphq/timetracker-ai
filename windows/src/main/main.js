@@ -430,6 +430,7 @@ function ipc() {
   h('tag:create', (name) => controller.createTag(name));
   h('timer:toggle', () => controller.running.length > 1 ? showMain('main') : controller.toggleTimer());
   h('timer:continue', (id) => controller.continueEntry(id));
+  h('entry:suggest', (text, excludeId) => controller.suggestEntryDescriptions(text, excludeId));
   h('entry:create', (p) => controller.createEntry(p));
   h('entry:split', (id, at) => controller.splitEntry(id, at));
   h('entry:update', (id, patch) => controller.updateEntry(id, patch));

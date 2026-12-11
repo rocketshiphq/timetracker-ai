@@ -31,7 +31,7 @@ struct TimelineWindowView: View {
                 HStack {
                     Image(systemName: "eye.slash")
                     Text("Timeline is off. It records the frontmost app (and window title if Accessibility is allowed) every 30 seconds, kept only on this Mac for 14 days.")
-                        .font(.callout)
+                        .font(TrackerTypography.callout)
                     Spacer()
                     Button("Turn on") { settings.data.timelineEnabled = true; recorder.refresh() }
                 }.padding(8).background(RoundedRectangle(cornerRadius: 8).fill(.quaternary))
@@ -45,7 +45,8 @@ struct TimelineWindowView: View {
                 }.frame(width: 220)
                 Button { load() } label: { Image(systemName: "arrow.clockwise") }.help("Refresh")
                 Spacer()
-                Text("\(DurationFormat.compact(segments.reduce(0) { $0 + $1.seconds })) recorded").foregroundStyle(.secondary)
+                let recorded = DurationFormat.compact(segments.reduce(0) { $0 + $1.seconds })
+                Text("\(Text(recorded).font(TrackerTypography.mono())) recorded").foregroundStyle(.secondary)
             }
             bar
             HSplitView {
@@ -55,11 +56,11 @@ struct TimelineWindowView: View {
                             Circle().fill(color(for: s.app)).frame(width: 8, height: 8)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(s.app)
-                                if let t = s.titles.first { Text(t).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                                if let t = s.titles.first { Text(t).font(TrackerTypography.caption).foregroundStyle(.secondary).lineLimit(1) }
                             }
                             Spacer()
-                            Text("\(timeText(s.start))–\(timeText(s.end))").font(.caption).foregroundStyle(.secondary)
-                            Text(DurationFormat.compact(s.seconds)).monospacedDigit().frame(width: 60, alignment: .trailing)
+                            Text("\(timeText(s.start))–\(timeText(s.end))").font(TrackerTypography.mono(11, relativeTo: .caption)).foregroundStyle(.secondary)
+                            Text(DurationFormat.compact(s.seconds)).font(TrackerTypography.mono()).frame(width: 60, alignment: .trailing)
                         }.tag(s.id)
                     }
                 }.frame(minWidth: 380)
@@ -86,15 +87,20 @@ struct TimelineWindowView: View {
                 }
             }
         }.frame(height: 22).clipShape(RoundedRectangle(cornerRadius: 4))
-            .overlay(alignment: .bottomLeading) { Text("0:00").font(.system(size: 8)).foregroundStyle(.secondary).offset(y: 10) }
+            .overlay(alignment: .bottomLeading) { Text("0:00").font(TrackerTypography.mono(8, relativeTo: .caption2)).foregroundStyle(.secondary).offset(y: 10) }
             .padding(.bottom, 10)
     }
 
     private var totals: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("By app").font(.headline)
+            Text("By app").font(TrackerTypography.heading)
             ForEach(Timeline.appTotals(segments, from: day, to: day.addingTimeInterval(86400)).prefix(10), id: \.app) { t in
-                HStack { Circle().fill(color(for: t.app)).frame(width: 8, height: 8); Text(t.app).lineLimit(1); Spacer(); Text(DurationFormat.compact(t.seconds)).monospacedDigit() }
+                HStack {
+                    Circle().fill(color(for: t.app)).frame(width: 8, height: 8)
+                    Text(t.app).lineLimit(1)
+                    Spacer()
+                    Text(DurationFormat.compact(t.seconds)).font(TrackerTypography.mono())
+                }
             }
             Spacer()
             Button("Delete all timeline data…", role: .destructive) {
@@ -108,7 +114,7 @@ struct TimelineWindowView: View {
     private var createBar: some View {
         HStack {
             if let span {
-                Text("\(timeText(span.start))–\(timeText(span.end)) (\(DurationFormat.compact(Int(span.end.timeIntervalSince(span.start)))))").monospacedDigit()
+                Text("\(timeText(span.start))–\(timeText(span.end)) (\(DurationFormat.compact(Int(span.end.timeIntervalSince(span.start)))))").font(TrackerTypography.mono())
                 TextField("Description", text: $description).textFieldStyle(.roundedBorder)
                 Button { showProjects.toggle() } label: { ProjectLabel(store: store, projectId: projectId) }
                     .popover(isPresented: $showProjects) { ProjectPicker(store: store, selected: projectId) { projectId = $0; showProjects = false } }

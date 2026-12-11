@@ -8,7 +8,7 @@ import { fmtDur, fmtDurShort, fmtDateKey, fmtClockMs, todayKey } from '../fmt.js
 import { addDays, dowOfKey, weekdayShort, parseDayKey, monthShort, dayLabel } from '../time.js';
 import { parseFilters, filtersToQuery, buildBody, paramsFromFilters, filtersFromParams, summaryRows, bucketSeries, stackSeries, editableReportIds, noneLabel, KIND_FOR_TAB, TAB_FOR_KIND, GROUPINGS, SUB_GROUPINGS, STACK_DIMENSIONS } from '../reports/model.js';
 import { formatDuration, parseDuration } from '../duration.js';
-import { openProjectPicker, openTagPicker, clockToMs, msToClockText, msToDay } from '../components.js';
+import { openProjectPicker, openTagPicker, clockInput, clockToMs, msToClockText, msToDay } from '../components.js';
 import { formDialog, FormError } from '../admin/common.js';
 import { applyRemote } from '../data.js';
 import { toPatch, withProjectAssignmentDefault } from '../entries.js';
@@ -412,7 +412,7 @@ export async function mount(el, info) {
     const originalDay = msToDay(originalStart), originalClock = msToClockText(originalStart);
     const description = h('input.input', { 'aria-label': 'Description', value: entry.description || '' });
     const date = h('input.input', { type: 'date', 'aria-label': 'Entry date', value: originalDay });
-    const start = h('input.input', { 'aria-label': 'Start time', value: originalClock });
+    const start = clockInput('input.input', { 'aria-label': 'Start time', value: originalClock });
     const duration = h('input.input', { 'aria-label': 'Duration', value: formatDuration(entry.duration) });
     let projectId = entry.project_id, taskId = entry.task_id, tagIds = [...(entry.tag_ids || [])];
     const project = h('button.btn', { type: 'button', onclick: (e) => openProjectPicker(e.currentTarget, { selectedId: projectId, onPick: (p) => {

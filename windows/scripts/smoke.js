@@ -193,8 +193,10 @@ async function main() {
   await addManual();
   check('manual entry rejects an out-of-range hour', await ev(`
     document.querySelector('#formWrap [role=alert]').textContent.includes('HH:mm')`));
-  await setTime(0, '00:10');
-  await setTime(1, '00:40');
+  await type('#formWrap .entry-time', '16');
+  await type('#formWrap label:nth-of-type(2) .entry-time', '16:30');
+  check('24-hour mode expands an hour-only start on blur', await ev(
+    `document.querySelector('#formWrap .entry-time').value === '16:00'`));
   await shot('windows-manual-entry.png');
   await addManual();
   const manual = await waitFor(async () => {
@@ -202,6 +204,8 @@ async function main() {
     return list.find((e) => e.description === 'Manual back-dated entry');
   }, 10000);
   check('manual entry created on the server (30 min)', !!manual && manual.duration === 1800, manual ? `duration ${manual.duration}s` : '');
+  check('hour-only start saves as 16:00 in the account time zone', !!manual
+    && await ev(`localParts(Date.parse(${JSON.stringify(manual.start)})).time === '16:00'`));
   check('manual entry defaults to billable', manual?.billable === true);
 
   // --- 5. edit and delete via UI
@@ -210,7 +214,7 @@ async function main() {
   await sleep(300);
   await ev(`(() => { const i = document.getElementById('formWrap').querySelector('input[type=text]'); i.focus(); i.select(); })()`);
   await cdp('Input.insertText', { text: 'Manual entry (edited)' });
-  await setTime(1, '00:45');
+  await setTime(1, '16:35');
   await ev(`[...document.querySelectorAll('#formWrap button')].find(b => b.textContent === 'Save').click()`);
   const edited = await waitFor(async () => {
     const entry = await api('GET', `/api/v9/workspaces/${wid}/time_entries/${manual.id}`);

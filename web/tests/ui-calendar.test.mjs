@@ -19,13 +19,18 @@ class Element {
     this.classes = new Set();
     this.classList = {
       add: (...names) => names.forEach((name) => this.classes.add(name)),
+      remove: (...names) => names.forEach((name) => this.classes.delete(name)),
       toggle: (name, enabled) => enabled ? this.classes.add(name) : this.classes.delete(name),
     };
   }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
   setAttribute(name, value) { this.attrs[name] = String(value); }
+  removeAttribute(name) { delete this.attrs[name]; }
+  scrollIntoView() {}
   addEventListener(event, listener) { this.listeners[event] = listener; }
+  removeEventListener(event) { delete this.listeners[event]; }
+  setPointerCapture() {}
   focus() { document.activeElement = this; }
   select() {}
   getBoundingClientRect() { return { left: 0, right: 0, top: 0, bottom: 0 }; }
@@ -50,7 +55,7 @@ class Element {
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 }
 
-async function withCalendar(t, run) {
+async function withCalendar(t, run, showEvents = false) {
   globalThis.Node = Element;
   globalThis.document = {
     createElement: () => new Element(),
@@ -74,11 +79,16 @@ async function withCalendar(t, run) {
   let days = ['2026-11-13', '2026-11-16', '2026-11-17', '2026-11-18', '2026-11-19'];
   let tick;
   t.mock.method(globalThis, 'setInterval', (fn) => { tick = fn; });
-  const cal = createCalendarView(container, { getDays: () => days, showEvents: () => false });
+  const previousFeeds = state.prefs.calendar_ics_urls;
+  const previousGcal = state.gcal;
+  if (showEvents) { state.prefs.calendar_ics_urls = ['demo']; state.gcal = { connected: false }; }
+  const cal = createCalendarView(container, { getDays: () => days, showEvents: () => showEvents });
   try {
     await run({ container, cache, refreshCurrent, createListView, state, render: cal.render, tick, selectDays: (value) => { days = value; cal.render(); } });
   } finally {
     cal.destroy();
+    state.prefs.calendar_ics_urls = previousFeeds;
+    state.gcal = previousGcal;
     cache.clear();
     refreshCurrent();
   }
@@ -201,8 +211,10 @@ test('both List editors shorten one overnight entry to an exact duration', async
 
     const manual = open('.range');
     const stop = manual.querySelectorAll('.input').find((field) => field.attrs['aria-label'] === 'Stop time');
-    stop.value = '01:00';
+    stop.value = '1';
     stop.listeners.input();
+    stop.listeners.blur({ currentTarget: stop });
+    assert.equal(stop.value, '01:00');
     await submit(manual);
     assert.deepEqual(patches.pop(), { start: original.start, stop: '2026-11-17T01:00:00Z' });
   } finally {
@@ -225,6 +237,20 @@ test('Manual uses the displayed date and List can open it for a specific day', a
     assert.equal(fields[0].value, '2026-11-16');
     assert.equal(manualMode.attrs['aria-pressed'], 'true');
     assert.equal(document.activeElement, fields[1]);
+    const oldFormat = state.prefs.time_format;
+    t.after(() => { state.prefs.time_format = oldFormat; });
+    const [start, stop] = fields.slice(1);
+    for (const [field, format, typed, shown] of [
+      [start, 'H:mm', '16', '16:00'], [stop, 'H:mm', '9', '09:00'],
+      [start, 'H:mm', '24', '24'], [start, 'H:mm', '9:30pm', '9:30pm'],
+      [start, 'h:mm A', '16', '16'],
+    ]) {
+      state.prefs.time_format = format;
+      field.value = typed;
+      field.listeners.blur({ currentTarget: field });
+      assert.equal(field.value, shown);
+    }
+    state.prefs.time_format = oldFormat;
     timerMode.listeners.click();
     assert.equal(bar.el.querySelector('.tb-manual').hidden, true);
 
@@ -350,3 +376,115 @@ test('clicking a calendar split uses the selected minute on the visible day and 
   assert.equal(state.current.id, 2);
   toasts.children[0].children.at(-1).listeners.click();
 }));
+
+test('calendar deduplicates loads, recovers after a failed fetch, and refreshes an open week', async (t) => {
+  let finish;
+  const fetch = t.mock.method(globalThis, 'fetch', () => new Promise((resolve, reject) => { finish = {resolve, reject}; }));
+  const clock = t.mock.method(Date, 'now', () => Date.parse('2026-11-16T10:00:00Z'));
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  await withCalendar(t, async ({ render, tick, container, selectDays }) => {
+    render();
+    render();
+    assert.equal(fetch.mock.callCount(), 1);
+    finish.reject(new Error('offline'));
+    await flush();
+    render();
+    assert.equal(fetch.mock.callCount(), 1);
+    clock.mock.mockImplementation(() => Date.parse('2026-11-16T10:01:01Z'));
+    tick();
+    assert.equal(fetch.mock.callCount(), 2);
+    const recovered = { id: 'm', title: 'Meeting', start: '2026-11-16T09:00:00Z', end: '2026-11-16T10:00:00Z' };
+    finish.resolve(Response.json([recovered]));
+    await flush();
+    assert.equal(container.querySelectorAll('.cal-event').length, 1);
+    clock.mock.mockImplementation(() => Date.parse('2026-11-16T10:07:00Z'));
+    tick();
+    assert.equal(fetch.mock.callCount(), 3);
+    const firstWeek = finish;
+    selectDays(['2026-11-23']);
+    finish.resolve(Response.json([]));
+    firstWeek.resolve(Response.json([recovered]));
+    await flush();
+    assert.equal(fetch.mock.callCount(), 4);
+    assert.equal(container.querySelectorAll('.cal-event').length, 0);
+  }, true);
+});
+
+test('entry description autocomplete selects only matching history from the same user and workspace', async (t) => withCalendar(t, async ({ cache, state }) => {
+  const { descriptionAutocomplete } = await import('../js/description-autocomplete.js');
+  const prior = state.user;
+  state.user = { id: 9 };
+  try {
+    const target = { id: 1, workspace_id: 7, user_id: 9, description: 'Design target', start: '2026-11-16T10:00:00Z' };
+    for (const row of [target,
+      { ...target, id: 2, description: 'Design review' },
+      { ...target, id: 3, description: 'DESIGN REVIEW', project_id: 8 },
+      { ...target, id: 4, description: 'Design in another workspace', workspace_id: 8 },
+      { ...target, id: 5, description: 'Design by another person', user_id: 10 },
+    ]) cache.set(row.id, row);
+    const input = new Element();
+    const picked = [];
+    const wrap = descriptionAutocomplete(input, { entry: () => target, onPick: () => picked.push(input.value) });
+    input.value = 'des';
+    input.listeners.input({});
+    assert.deepEqual(wrap.querySelectorAll('.tb-sug').map((option) => option.textContent), ['Design review']);
+    assert.equal(input.attrs['aria-expanded'], 'true');
+    let prevented = false;
+    const key = (key) => input.listeners.keydown({ key, preventDefault() { prevented = true; }, stopPropagation() {} });
+    key('ArrowDown');
+    assert.equal(input.attrs['aria-activedescendant'], input.attrs['aria-controls'] + '-0');
+    key('Enter');
+    assert.equal(prevented, true);
+    assert.equal(input.attrs['aria-expanded'], 'false');
+    assert.deepEqual(picked, ['Design review']);
+  } finally { state.user = prior; }
+}));
+
+
+test('an event response waits for the calendar pointer interaction to finish', async (t) => {
+  let finish;
+  t.mock.method(globalThis, 'fetch', () => new Promise((resolve) => { finish = resolve; }));
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+  await withCalendar(t, async ({ render, container, cache }) => {
+    cache.set(1, entry(1, 1, '2026-11-16T08:00:00Z', '2026-11-16T09:00:00Z'));
+    render();
+    const block = container.querySelector('.cal-block');
+    const columns = () => container.querySelectorAll('.cal-col');
+    const col = columns()[1];
+    block.parentElement = col;
+    block.listeners.pointerdown({ target: block, button: 0, pointerType: 'mouse', pointerId: 1, stopPropagation() {} });
+    finish(Response.json([{ id: 'm', title: 'Meeting', start: '2026-11-16T09:00:00Z', end: '2026-11-16T10:00:00Z' }]));
+    await flush();
+    assert.equal(columns()[1], col);
+    assert.equal(container.querySelector('.cal-event'), null);
+    await block.listeners.pointerup({ type: 'pointerup' });
+    await flush();
+    assert.notEqual(columns()[1], col);
+    assert.ok(container.querySelector('.cal-event'));
+
+    const empty = columns()[0];
+    empty.listeners.pointerdown({ target: empty, button: 0, pointerType: 'mouse', pointerId: 1, clientY: 0 });
+    render();
+    assert.equal(columns()[0], empty);
+    await empty.listeners.lostpointercapture({ type: 'lostpointercapture' });
+    assert.notEqual(columns()[0], empty);
+  }, true);
+});
+
+test('successful multi-source calendar reads are kept until the range changes', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json([]));
+  const clock = t.mock.method(Date, 'now', () => Date.parse('2026-11-16T10:00:00Z'));
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  await withCalendar(t, async ({ render, tick, selectDays, state }) => {
+    state.gcal = { connected: true };
+    render();
+    await flush();
+    clock.mock.mockImplementation(() => Date.parse('2026-11-16T10:07:00Z'));
+    tick();
+    render();
+    assert.equal(fetch.mock.callCount(), 1);
+    selectDays(['2026-11-23']);
+    await flush();
+    assert.equal(fetch.mock.callCount(), 2);
+  }, true);
+});

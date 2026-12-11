@@ -137,6 +137,15 @@ export function projectChip(entry, { clickable = false, onclick } = {}) {
     dot(color), h('span.proj-name', name || 'Project'), client && h('span.proj-client', client));
 }
 
+export function clockInput(spec, attrs) {
+  return h(spec, { type: 'text', ...attrs, onblur: (e) => {
+    const field = e.currentTarget;
+    if (state.prefs.time_format !== 'H:mm' || !/^\d{1,2}$/.test(field.value.trim())) return;
+    const clock = parseClock(field.value);
+    if (clock) field.value = formatClockHM(clock.h, clock.mi, state.prefs.time_format);
+  } });
+}
+
 /** Parse "09:30"-style input in the user's format for a given day. Returns ms or null. */
 export function clockToMs(dayKeyStr, text) {
   const c = parseClock(text);

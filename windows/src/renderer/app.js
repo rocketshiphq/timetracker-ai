@@ -7,7 +7,7 @@ let view = 'main';          // main | settings
 let viewDay = 0;            // 0 = today, -1 = yesterday ...
 let draft = { description: '', project_id: null, tag_ids: [] };
 let formMode = null;        // null | {mode:'new'} | {mode:'edit', id}
-let acItems = [], acSel = -1;
+let nextSuggestionList = 0;
 let busy = false;
 let parallelDraft = false;
 let calendarOpen = false, splitMode = false, zoomIndex = 2;
@@ -47,20 +47,27 @@ const clock = (iso) => new Date(iso).toLocaleTimeString([], {
   ...(use12h() ? { hour12: true } : { hourCycle: 'h23' }),
 });
 const pad = (n) => String(n).padStart(2, '0');
-const timePattern = '(?:[01][0-9]|2[0-3]):[0-5][0-9]';
+const timePattern = '(?:[01]?[0-9]|2[0-3])(?::[0-5][0-9])?';
+const timeHint = 'Enter a 24-hour time such as 16 or 16:30 (HH:mm).';
 const validTime = new RegExp(`^${timePattern}$`);
 function entryTimeInput(value) {
   const attrs = { class: 'entry-time', value, required: true };
   return use12h() ? el('input', { ...attrs, type: 'time' }) : el('input', {
     ...attrs, type: 'text', placeholder: 'HH:mm', pattern: timePattern,
-    title: 'Enter a 24-hour time in HH:mm format', maxlength: 5,
+    title: timeHint, maxlength: 5,
+    onchange: (ev) => {
+      const field = ev.target;
+      if (!validTime.test(field.value)) return;
+      const [hour, minute = '00'] = field.value.split(':');
+      field.value = `${pad(hour)}:${minute}`;
+    },
   });
 }
 function localParts(ms) { const p = C.parts(ms, S.zone); return { date: `${p.y}-${pad(p.m)}-${pad(p.d)}`, time: `${pad(p.h)}:${pad(p.mi)}` }; }
 function toMs(date, time) {
   if (!date) throw new Error('Enter a date.');
-  if (!validTime.test(time)) throw new Error(use12h() ? 'Enter a valid time.' : 'Enter a 24-hour time in HH:mm format.');
-  const [y, m, d] = date.split('-').map(Number); const [h, mi] = time.split(':').map(Number);
+  if (!validTime.test(time)) throw new Error(use12h() ? 'Enter a valid time.' : timeHint);
+  const [y, m, d] = date.split('-').map(Number); const [h, mi = 0] = time.split(':').map(Number);
   return C.zonedToMs({ y, m, d, h, mi }, S.zone);
 }
 function dayLabel() {
@@ -132,18 +139,20 @@ function bindTimerControls() {
     if (!row) {
       const input = el('input', { type: 'text', placeholder: 'Description', 'aria-label': 'Running timer description' });
       const save = el('button', { class: 'btn small', type: 'submit', disabled: true }, 'Save');
-      input.oninput = () => { save.disabled = input.value === input.defaultValue; };
+      const markEdited = () => { save.disabled = input.value === input.defaultValue; };
+      input.addEventListener('input', markEdited);
+      const description = descriptionAutocomplete(input, { excludeId: entry.id, onPick: markEdited });
       row = el('form', { class: 'row timer-active-row', 'data-id': entry.id, onsubmit: async (ev) => {
         ev.preventDefault();
         save.disabled = true;
         try { await tt.updateEntry(entry.id, { description: input.value }); }
         catch (err) { toast(err.message); save.disabled = false; }
-      } }, input, save,
+      } }, description, save,
         el('span', { class: 'mono', 'data-run-dur': entry.id }, C.hms(C.entrySeconds(entry, Date.now()))),
         el('button', { class: 'btn stop small', type: 'button', onclick: () => run(() => tt.stop(entry.id)) }, 'Stop'));
       active.append(row);
     }
-    const input = row.elements[0], save = row.elements[1];
+    const [input, save] = row.elements;
     if (input.value === input.defaultValue || input.value === (entry.description || '')) {
       input.value = input.defaultValue = entry.description || '';
       save.disabled = true;
@@ -170,30 +179,83 @@ function renderPomodoro() {
   if (!p || !p.enabled) { box.hidden = true; return; }
   box.hidden = false;
   const left = p.remainingMs != null ? C.hms(Math.ceil(p.remainingMs / 1000)).replace(/^0:/, '') : '';
-  const labels = { idle: 'Pomodoro', focus: `Focus ${left}`, onBreak: `Break ${left}`, awaitingBreak: 'Focus done: start break?', awaitingFocus: 'Break done: start focus?' };
+  const labels = { idle: 'Pomodoro', focus: 'Focus', onBreak: 'Break', awaitingBreak: 'Focus done: start break?', awaitingFocus: 'Break done: start focus?' };
   box.replaceChildren(
-    el('span', {}, labels[p.phase] || 'Pomodoro', p.completed ? el('span', { class: 'muted small' }, `  · ${p.completed} done`) : null),
+    el('span', {}, labels[p.phase] || 'Pomodoro',
+      (p.phase === 'focus' || p.phase === 'onBreak') && left ? [' ', el('span', { class: 'mono' }, left)] : null,
+      p.completed ? el('span', { class: 'muted small' }, `  · ${p.completed} done`) : null),
     el('span', { class: 'row' },
       p.phase === 'idle' ? el('button', { class: 'btn small', onclick: () => run(() => tt.pomodoro('start')) }, 'Start Pomodoro')
         : [el('button', { class: 'btn small', onclick: () => run(() => tt.pomodoro('advance')) }, p.phase === 'focus' ? 'Skip to break' : 'Next'), el('button', { class: 'btn small', onclick: () => run(() => tt.pomodoro('stop')) }, 'End')]));
 }
 
 // ---------- autocomplete
-function showAc() {
-  const ul = $('ac');
-  const q = $('desc').value;
-  acItems = q.trim().length ? C.suggestDescriptions(S.entries, q, 6) : [];
-  acSel = -1;
-  ul.replaceChildren(...acItems.map((s, i) => el('li', { role: 'option', onmousedown: (ev) => { ev.preventDefault(); pickAc(i); } },
-    el('span', {}, s.description), el('span', { class: 'muted small' }, (project(s.project_id) || {}).name || ''))));
-  ul.hidden = acItems.length === 0;
-}
-function pickAc(i) {
-  const s = acItems[i];
-  if (!s) return;
-  $('ac').hidden = true;
-  draft = { description: s.description, project_id: s.project_id, tag_ids: s.tag_ids };
-  $('desc').value = draft.description; bindTimerControls();
+function descriptionAutocomplete(input, { excludeId, onPick } = {}) {
+  const list = el('ul', { id: `description-suggestions-${++nextSuggestionList}`, class: 'ac', role: 'listbox', hidden: true });
+  input.setAttribute('autocomplete', 'off');
+  input.setAttribute('role', 'combobox');
+  input.setAttribute('aria-autocomplete', 'list');
+  input.setAttribute('aria-controls', list.id);
+  input.setAttribute('aria-expanded', 'false');
+  let items = [], selected = -1, queryVersion = 0;
+
+  function hide() {
+    queryVersion++;
+    list.hidden = true;
+    selected = -1;
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+  }
+  function pick(item) {
+    input.value = item.description;
+    hide();
+    onPick?.(item);
+  }
+  function show(results) {
+    items = results;
+    list.replaceChildren(...items.map((item, index) => el('li', {
+      id: `${list.id}-${index}`, role: 'option', 'aria-selected': 'false',
+      onmousedown: (event) => event.preventDefault(), onclick: () => pick(item),
+    }, el('span', {}, item.description), el('span', { class: 'muted small' }, project(item.project_id)?.name || ''))));
+    list.hidden = items.length === 0;
+    input.setAttribute('aria-expanded', String(!list.hidden));
+  }
+  input.addEventListener('input', async (event) => {
+    hide();
+    const query = input.value;
+    if (!S?.connected || !query.trim() || event.isComposing) return;
+    const version = queryVersion;
+    const local = S.entries.filter((entry) => entry.workspace_id === S.workspaceId && entry.id !== excludeId && !entry.server_deleted_at);
+    show(C.suggestDescriptions(local, query, 6));
+    if (!S.online || items.length === 6) return;
+    try {
+      const results = await tt.suggestEntryDescriptions(query, excludeId);
+      if (version === queryVersion && selected < 0 && document.activeElement === input && input.value === query) show(results);
+    } catch { /* Local history is still available. */ }
+  });
+  input.addEventListener('blur', hide);
+  input.addEventListener('keydown', (event) => {
+    if (event.isComposing) return;
+    if (event.key === 'Escape' && !list.hidden) {
+      event.preventDefault();
+      hide();
+    } else if (event.key === 'Enter' && !list.hidden && selected >= 0) {
+      event.preventDefault();
+      pick(items[selected]);
+    } else if (!list.hidden && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      event.preventDefault();
+      selected = event.key === 'ArrowDown' ? (selected + 1) % items.length
+        : (selected <= 0 ? items.length - 1 : selected - 1);
+      [...list.children].forEach((option, index) => {
+        option.classList.toggle('sel', index === selected);
+        option.setAttribute('aria-selected', String(index === selected));
+      });
+      const option = list.children[selected];
+      input.setAttribute('aria-activedescendant', option.id);
+      option.scrollIntoView({ block: 'nearest' });
+    }
+  });
+  return el('div', { class: 'ac-wrap' }, input, list);
 }
 
 async function startStop() {
@@ -241,7 +303,7 @@ function renderList(scrollToEntries = false) {
       el('div', { class: 'meta' },
         p ? [el('span', { class: 'dot', style: `background:${p.color || 'var(--accent)'}` }), el('span', {}, p.name)] : null,
         tags.map((t) => el('span', { class: 'tag' }, t)),
-        el('span', {}, `${clock(e.start)} – ${isRun ? 'now' : clock(e.stop)}`),
+        el('span', { class: 'mono' }, `${clock(e.start)} – ${isRun ? 'now' : clock(e.stop)}`),
         e.id < 0 ? el('span', { class: 'tag' }, 'queued') : null),
       el('div', { class: 'acts' },
         !isRun ? el('button', { class: 'btn small', title: 'Continue (start a new timer with these details)', onclick: () => run(() => tt.continueEntry(e.id)) }, '▶ Continue') : el('button', { class: 'btn stop small', onclick: () => run(() => tt.stop(e.id)) }, 'Stop'),
@@ -259,12 +321,14 @@ function renderCalendar(scrollToEntries = false) {
   timeline.style.height = `${(end - start) * hour / 3600000}px`;
   const nodes = [];
   for (let at = start; at < end; at += 3600000) {
-    nodes.push(el('div', { class: 'hour-line', style: `top:${(at - start) / 3600000 * hour}px` }, clock(at)));
+    nodes.push(el('div', { class: 'hour-line mono', style: `top:${(at - start) / 3600000 * hour}px` }, clock(at)));
   }
   const blocks = C.calendarBlocks(S.entries, start, end, Date.now());
   for (const { entry, start: from, end: to, column, columns } of blocks) {
     const top = (from - start) / 3600000 * hour, height = (to - from) / 3600000 * hour;
-    const label = `${entry.description || 'Untitled'} · ${clock(entry.start)} – ${entry.stop ? clock(entry.stop) : 'now'}`;
+    const description = entry.description || 'Untitled';
+    const range = `${clock(entry.start)} – ${entry.stop ? clock(entry.stop) : 'now'}`;
+    const label = `${description} · ${range}`;
     const block = el('button', { type: 'button', class: 'cal-block', title: label, 'aria-label': label,
       'data-id': entry.id, style: `top:${top}px;height:${Math.max(1, height)}px;left:${100 * column / columns}%;width:${100 / columns}%`,
       onclick: (ev) => {
@@ -272,7 +336,7 @@ function renderCalendar(scrollToEntries = false) {
         const rect = block.getBoundingClientRect();
         const fraction = ev.detail ? Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height)) : 0.5;
         openSplit(entry, from + (to - from) * fraction);
-      } }, label);
+      } }, `${description} · `, el('span', { class: 'mono' }, range));
     nodes.push(block);
   }
   timeline.replaceChildren(...nodes);
@@ -370,7 +434,7 @@ function renderForm() {
     date: el('input', { type: 'date', value: sp.date }),
     start: entryTimeInput(sp.time),
     end: entryTimeInput(ep.time),
-    dur: el('input', { type: 'text', placeholder: 'e.g. 1h 30m' }),
+    dur: el('input', { type: 'text', class: 'mono', placeholder: 'e.g. 1h 30m' }),
   };
   f.proj.value = editing && e.project_id != null ? String(e.project_id) : '';
   const tagSel = new Set(editing ? e.tag_ids || [] : []);
@@ -415,14 +479,18 @@ function renderForm() {
   };
   w.replaceChildren(
     el('h1', {}, editing ? 'Edit entry' : 'Manual entry'),
-    el('label', {}, 'Description', f.desc),
+    el('label', {}, 'Description', descriptionAutocomplete(f.desc, { excludeId: e?.id })),
     el('div', { class: 'grid2' }, el('label', {}, 'Project', f.proj), el('label', {}, 'Date', f.date)),
     el('div', { class: 'grid2' }, el('label', {}, 'Start', f.start), isRun ? el('div', { class: 'muted small' }, 'Running: stop it to set an end time.') : el('label', {}, 'End', f.end)),
     isRun ? null : el('label', {}, 'Duration (optional, e.g. 1:30, 90m, 1.5)', f.dur),
     S.tags.length ? el('div', { class: 'row wrap' }, S.tags.map((t) => el('label', { class: 'inline' }, el('input', { type: 'checkbox', checked: tagSel.has(t.id), onchange: (ev) => (ev.target.checked ? tagSel.add(t.id) : tagSel.delete(t.id)) }), t.name))) : null,
     err,
     el('div', { class: 'row' }, el('button', { class: 'btn primary', type: 'button', onclick: submit }, editing ? 'Save' : 'Add entry'), el('button', { class: 'btn', type: 'button', onclick: closeForm }, 'Cancel')));
-  w.onkeydown = (ev) => { if (ev.key === 'Enter' && ev.target.tagName === 'INPUT' && ev.target.type !== 'checkbox') submit(); if (ev.key === 'Escape') closeForm(); };
+  w.onkeydown = (ev) => {
+    if (ev.defaultPrevented || ev.isComposing) return;
+    if (ev.key === 'Enter' && ev.target.tagName === 'INPUT' && ev.target.type !== 'checkbox') submit();
+    if (ev.key === 'Escape') closeForm();
+  };
   f.desc.focus();
 }
 
@@ -446,7 +514,7 @@ function renderSettings() {
   const check = (label, val, onch) => el('label', { class: 'inline' }, el('input', { type: 'checkbox', checked: !!val, onchange: (e) => onch(e.target.checked) }), label);
   const num = (label, val, min, max, onch) => el('label', {}, label, el('input', { type: 'number', min, max, value: val, onchange: (e) => { const n = Number(e.target.value); if (n >= min && n <= max) onch(n); } }));
   const shortcutInput = (name, label) => {
-    const inp = el('input', { type: 'text', class: 'sc', readonly: true, value: set.shortcuts[name] || '', placeholder: 'Click, then press keys' });
+    const inp = el('input', { type: 'text', class: 'mono', readonly: true, value: set.shortcuts[name] || '', placeholder: 'Click, then press keys' });
     inp.addEventListener('keydown', (ev) => {
       ev.preventDefault();
       if (ev.key === 'Backspace' || ev.key === 'Delete') { run(() => tt.setSettings({ shortcuts: { [name]: '' } })); return; }
@@ -589,19 +657,15 @@ $('dayNext').addEventListener('click', () => { viewDay = Math.min(0, viewDay + 1
 $('btnManual').addEventListener('click', () => (formMode ? closeForm() : openForm({ mode: 'new' })));
 $('proj').addEventListener('change', (e) => setField('project_id', e.target.value ? Number(e.target.value) : null));
 const desc = $('desc');
-desc.addEventListener('input', () => { showAc(); draft.description = desc.value; });
-desc.addEventListener('blur', () => {
-  $('ac').hidden = true;
-});
-desc.addEventListener('keydown', (e) => {
-  const open = !$('ac').hidden;
-  if (e.key === 'ArrowDown' && open) { e.preventDefault(); acSel = (acSel + 1) % acItems.length; [...$('ac').children].forEach((li, i) => li.classList.toggle('sel', i === acSel)); }
-  else if (e.key === 'ArrowUp' && open) { e.preventDefault(); acSel = (acSel - 1 + acItems.length) % acItems.length; [...$('ac').children].forEach((li, i) => li.classList.toggle('sel', i === acSel)); }
-  else if (e.key === 'Escape') $('ac').hidden = true;
-  else if (e.key === 'Enter') {
-    e.preventDefault();
-    if (open && acSel >= 0) { pickAc(acSel); return; }
-    $('ac').hidden = true;
+const descSlot = $('descriptionSlot');
+descSlot.append(descriptionAutocomplete(desc, { onPick: (item) => {
+  draft = { description: item.description, project_id: item.project_id, tag_ids: item.tag_ids };
+  bindTimerControls();
+} }));
+desc.addEventListener('input', () => { draft.description = desc.value; });
+desc.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.defaultPrevented && !event.isComposing) {
+    event.preventDefault();
     startStop();
   }
 });

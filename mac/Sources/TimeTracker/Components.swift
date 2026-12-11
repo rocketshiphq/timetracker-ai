@@ -39,8 +39,8 @@ struct ProjectPicker: View {
                 VStack(alignment: .leading, spacing: 2) {
                     row(nil, "No project", selected == nil)
                     ForEach(groups, id: \.client) { g in
-                        if !g.client.isEmpty { Text(g.client).font(.caption).foregroundStyle(.secondary).padding(.top, 6) }
-                        else if groups.count > 1 { Text("No client").font(.caption).foregroundStyle(.secondary).padding(.top, 6) }
+                        if !g.client.isEmpty { Text(g.client).font(TrackerTypography.caption).foregroundStyle(.secondary).padding(.top, 6) }
+                        else if groups.count > 1 { Text("No client").font(TrackerTypography.caption).foregroundStyle(.secondary).padding(.top, 6) }
                         ForEach(g.projects) { p in row(p, p.name, selected == p.id) }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
@@ -91,7 +91,7 @@ struct TagPicker: View {
                 Button(creating ? "Creating…" : "Create", action: createTag)
                     .disabled(creating || newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            if let creationError { Text(creationError).font(.caption).foregroundStyle(.red) }
+            if let creationError { Text(creationError).font(TrackerTypography.caption).foregroundStyle(.red) }
         }.padding(10).frame(width: 240, alignment: .leading)
             .task { await store.refreshTags() }
     }

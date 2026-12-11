@@ -30,7 +30,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     // MARK: launch
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        applyDockPolicy()
         Notifier.shared.setUp()
         Notifier.shared.requestAuthorization()
         Notifier.shared.onAction = { [weak self] action, info in self?.handleNotificationAction(action, info) }
@@ -38,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         wireCommands()
         setUpStatusItem()
         setUpPopover()
+        showMainWindow()
 
         idle.onWake = { [weak self] in
             self?.store.pollNow()
@@ -63,8 +63,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         RunLoop.main.add(t, forMode: .common)
         titleTimer = t
         updateStatusTitle()
-
-        DispatchQueue.main.async { [weak self] in self?.showMainWindow() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -162,7 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         shortcuts.configure(enabled: d.shortcutsEnabled, toggle: d.toggleShortcut, show: d.showShortcut)
     }
 
-    private func applyDockPolicy() {
+    func applyDockPolicy() {
         let wanted: NSApplication.ActivationPolicy = settings.data.dockIconEnabled ? .regular : .accessory
         if NSApp.activationPolicy() != wanted { NSApp.setActivationPolicy(wanted) }
     }
@@ -185,7 +183,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         popover.animates = false
         popover.delegate = self
         let view = PopoverView(store: store, settings: settings, pomodoro: pomodoro, calendar: calendar, commands: commands)
-        popover.contentViewController = NSHostingController(rootView: view)
+        popover.contentViewController = NSHostingController(rootView: view.font(TrackerTypography.body))
     }
 
     func updateStatusTitle() {
@@ -197,15 +195,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             img?.isTemplate = true
             button.image = img
         }
-        var title = ""
-        if let e = running {
-            title = " " + DurationFormat.hm(e.elapsed())
-            if settings.data.showDescriptionInMenuBar, !e.description.isEmpty {
-                title += "  " + (e.description.count > 24 ? String(e.description.prefix(24)) + "…" : e.description)
-            }
+        let clock = running.map { " " + DurationFormat.hm($0.elapsed()) } ?? ""
+        let description: String
+        if let e = running, settings.data.showDescriptionInMenuBar, !e.description.isEmpty {
+            description = "  " + (e.description.count > 24 ? String(e.description.prefix(24)) + "…" : e.description)
+        } else {
+            description = ""
         }
-        if button.title != title {
-            button.attributedTitle = NSAttributedString(string: title, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)])
+        if button.title != clock + description {
+            let size = NSFont.systemFontSize
+            let title = NSMutableAttributedString(string: clock, attributes: [.font: TrackerTypography.menuBarClock(size: size)])
+            title.append(NSAttributedString(string: description, attributes: [.font: TrackerTypography.menuBarBody(size: size)]))
+            button.attributedTitle = title
         }
         button.toolTip = running.map { "Tracking: \($0.description.isEmpty ? "(no description)" : $0.description)" } ?? "Time Tracker"
     }
@@ -273,7 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .miniaturizable, .resizable],
                          backing: .buffered, defer: false)
         w.title = title
-        let host = NSHostingController(rootView: content())
+        let host = NSHostingController(rootView: content().font(TrackerTypography.body))
         host.sizingOptions = []  // keep the window at `size`; don't shrink to the content's minimum
         w.contentViewController = host
         w.setContentSize(size)

@@ -18,7 +18,12 @@ export function createCalendarView(container, opts) {
   container.append(root);
   let events = [];
   let eventsKey = '';
+  let requestId = 0;
+  let loading = false;
+  let refreshAfter = 0;
   let drag = null;
+  let redrawPending = false;
+  let destroyed = false;
   let scrolled = false;
   const tz = () => state.tz;
 
@@ -50,15 +55,44 @@ export function createCalendarView(container, opts) {
 
   function hourLabel(hh) { return formatClockHM(hh, 0, state.prefs.time_format); }
 
+  function invalidateEvents() {
+    requestId++;
+    loading = false;
+    eventsKey = '';
+    events = [];
+    refreshAfter = 0;
+  }
+
   async function loadEvents(days) {
-    if (!opts.showEvents() || !calendarAvailable()) { events = []; return; }
-    const key = days[0] + days[days.length - 1];
-    if (key === eventsKey) return;
-    try {
-      events = await get('/tt/v1/calendar/events', { start: iso(startOfDayMs(days[0], tz())), end: iso(startOfDayMs(addDays(days[days.length - 1], 1), tz())) });
+    if (!opts.showEvents() || !calendarAvailable()) {
+      if (eventsKey) invalidateEvents();
+      return;
+    }
+    const key = [days[0], days.at(-1), tz()].join('/');
+    if (key !== eventsKey) {
+      invalidateEvents();
       eventsKey = key;
-    } catch (e) { events = []; if (!e.network) toast(`Calendar events unavailable: ${e.message}`, { kind: 'error' }); }
-    render();
+    }
+    if (loading || Date.now() < refreshAfter) return;
+    const id = ++requestId;
+    loading = true;
+    try {
+      const result = await get('/tt/v1/calendar/events', { start: iso(startOfDayMs(days[0], tz())), end: iso(startOfDayMs(addDays(days[days.length - 1], 1), tz())) });
+      if (id !== requestId) return;
+      events = result;
+      // A partial response can look successful when multiple sources are configured.
+      const singleFeed = state.prefs.calendar_ics_urls?.length === 1 && state.gcal?.connected === false;
+      refreshAfter = singleFeed ? Date.now() + 300000 : Infinity;
+    } catch (e) {
+      if (id !== requestId) return;
+      refreshAfter = Date.now() + 60000;
+      if (!e.network) toast(`Calendar events unavailable: ${e.message}`, { kind: 'error' });
+    } finally {
+      if (id === requestId) {
+        loading = false;
+        render();
+      }
+    }
   }
 
   const days0 = () => opts.getDays();
@@ -74,6 +108,9 @@ export function createCalendarView(container, opts) {
   }
 
   function render() {
+    if (destroyed) return;
+    if (drag) { redrawPending = true; return; }
+    redrawPending = false;
     const days = opts.getDays();
     const now = Math.floor(Date.now() / 1000) * 1000;
     const items = entriesInRange(startOfDayMs(days[0], tz()), startOfDayMs(addDays(days[days.length - 1], 1), tz()), now)
@@ -110,7 +147,7 @@ export function createCalendarView(container, opts) {
       head.append(h('button.cal-dayhead', { type: 'button', class: dk === t ? 'today' : '', onclick: () => opts.onDayClick && opts.onDayClick(dk), 'aria-label': `Open ${dayLabel(dk)}` },
         h('span.cal-dow', weekdayShort(dowOfKey(dk))), h('span.cal-dom', String(d)), h('span.cal-tot.mono.small', total ? fmtDur(total) : '')));
       const col = h('div.cal-col', { 'data-day': dk, class: `${dk === t ? 'today' : ''} ${hasEvents ? 'with-events' : ''}` });
-      col.addEventListener('pointerdown', (ev) => { if (!splitMode && ev.target === col && ev.button === 0 && ev.pointerType !== 'touch') startCreate(ev, col, dk); });
+      col.addEventListener('pointerdown', (ev) => { if (!drag && !splitMode && ev.target === col && ev.button === 0 && ev.pointerType !== 'touch') startCreate(ev, col, dk); });
       const lay = layoutColumns(segs.map((s) => ({ id: s.id, start: s.startMin, end: s.endMin })));
       for (const s of segs) {
         const pos = lay.get(s.id);
@@ -164,7 +201,7 @@ export function createCalendarView(container, opts) {
       height > 44 && h('div.cal-time.mono', `${startText} - ${endText}`),
       !running && h('div.cal-handle.bottom', { 'data-mode': 'resize-end' }));
     el.addEventListener('pointerdown', (ev) => {
-      if (ev.button !== 0) return;
+      if (drag || ev.button !== 0) return;
       const mode = ev.target.dataset && ev.target.dataset.mode ? ev.target.dataset.mode : 'move';
       if (splitMode || running || ev.pointerType === 'touch') return;
       ev.stopPropagation();
@@ -237,11 +274,13 @@ export function createCalendarView(container, opts) {
       el.style.transform = drag.dDays ? `translateX(${drag.dDays * drag.colW}px)` : '';
       el.dataset.preview = `${fmtMin(r.startMin)} - ${fmtMin(r.endMin)}`;
     };
-    const up = async () => {
+    const up = async (event) => {
       el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', up); el.removeEventListener('pointercancel', up);
+      el.removeEventListener('lostpointercapture', up);
       el.classList.remove('dragging');
-      const d = drag; setTimeout(() => { drag = null; }, 0);
-      if (!d.moved || !d.res) return;
+      const d = drag;
+      setTimeout(endInteraction, 0);
+      if (event.type === 'lostpointercapture' || !d.moved || !d.res) return;
       const e = s.entry;
       const r = d.res;
       const changes = {};
@@ -254,8 +293,14 @@ export function createCalendarView(container, opts) {
       render();
     };
     el.addEventListener('pointermove', move); el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
+    el.addEventListener('lostpointercapture', up);
   }
   const fmtMin = (m) => formatClockHM(Math.floor(m / 60) % 24, Math.round(m % 60), state.prefs.time_format);
+
+  function endInteraction() {
+    drag = null;
+    if (redrawPending) render();
+  }
 
   function startCreate(ev, col, dk) {
     const rect = col.getBoundingClientRect();
@@ -264,6 +309,7 @@ export function createCalendarView(container, opts) {
     const ghost = h('div.cal-block.ghost', { style: { top: `${Math.round(m0 / step()) * step() * ppm}px`, height: '2px' } });
     col.append(ghost);
     col.setPointerCapture(ev.pointerId);
+    drag = { mode: 'create' };
     let moved = false, res = null;
     const move = (e) => {
       const dy = e.clientY - rect.top - y0;
@@ -272,10 +318,12 @@ export function createCalendarView(container, opts) {
       ghost.style.top = `${res.startMin * ppm}px`; ghost.style.height = `${(res.endMin - res.startMin) * ppm}px`;
       ghost.dataset.preview = `${fmtMin(res.startMin)} - ${fmtMin(res.endMin)}`;
     };
-    const up = async () => {
+    const up = async (event) => {
       col.removeEventListener('pointermove', move); col.removeEventListener('pointerup', up); col.removeEventListener('pointercancel', up);
+      col.removeEventListener('lostpointercapture', up);
       ghost.remove();
-      if (!moved || !res) return;
+      endInteraction();
+      if (event.type === 'lostpointercapture' || !moved || !res) return;
       const s = atMinutes(dk, res.startMin, tz()), e = atMinutes(dk, res.endMin, tz());
       try {
         const created = await createEntry({ description: '' }, s, e);
@@ -285,10 +333,11 @@ export function createCalendarView(container, opts) {
       } catch (x) { toastError(x); }
     };
     col.addEventListener('pointermove', move); col.addEventListener('pointerup', up); col.addEventListener('pointercancel', up);
+    col.addEventListener('lostpointercapture', up);
   }
 
-  const offs = [on('entries', () => { if (!drag) render(); }), on('meta', render), on('prefs', () => { eventsKey = ''; render(); }), on('gcal', () => { eventsKey = ''; render(); })];
-  const tick = setInterval(() => { if (!drag && !document.hidden) { const n = root.querySelector('.cal-now'); if (n) n.style.top = `${minutesIntoDay(Date.now(), tz()) * ppm}px`; if (state.current) render(); } }, 30000);
-  return { render, invalidateEvents() { eventsKey = ''; }, destroy() { clearInterval(tick); offs.forEach((f) => f()); root.remove(); } };
+  const offs = [on('entries', render), on('meta', render), on('prefs', () => { invalidateEvents(); render(); }), on('gcal', () => { invalidateEvents(); render(); })];
+  const tick = setInterval(() => { if (!drag && !document.hidden) { const n = root.querySelector('.cal-now'); if (n) n.style.top = `${minutesIntoDay(Date.now(), tz()) * ppm}px`; if (state.current) render(); else loadEvents(days0()); } }, 30000);
+  return { render, invalidateEvents, destroy() { destroyed = true; invalidateEvents(); clearInterval(tick); offs.forEach((f) => f()); root.remove(); } };
 }
 void dayKey;

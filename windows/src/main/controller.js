@@ -4,9 +4,10 @@ const { EventEmitter } = require('events');
 const { ApiClient, normalizeBase } = require('../core/api');
 const { OfflineQueue, ApiError, buildBase, effectivePatch } = require('../core/queue');
 const { splitBounds } = require('../core/calendar');
-const { mergeChanges } = require('../core/entries');
+const { mergeChanges, suggestDescriptions } = require('../core/entries');
 
 const HISTORY_DAYS = 14;
+const DESCRIPTION_HISTORY_DAYS = 120;
 const POLL_FALLBACK_MS = 30000;
 const POLL_SAFETY_MS = 5 * 60000;
 
@@ -17,6 +18,7 @@ class Controller extends EventEmitter {
     this.fetchImpl = fetchImpl;
     this.now = now;
     this.api = null;
+    this.descriptionHistory = null;
     this.queue = new OfflineQueue({ load: () => store.loadQueue(), save: (o) => store.saveQueue(o) });
     this.serverById = new Map();   // last entry values seen from the server (basis for `_base`)
     this.s = {
@@ -59,6 +61,7 @@ class Controller extends EventEmitter {
     this.stop();
     const where = this.store.saveCredentials({ base: b, token: t });
     this.api = api;
+    this.descriptionHistory = null;
     this.queue.clear();
     this.serverById.clear();
     this.s = { ...this.s, connected: true, base: b, tokenStorage: where, entries: [], authError: false, syncError: null, online: true };
@@ -72,6 +75,7 @@ class Controller extends EventEmitter {
     this.queue.clear();
     this.serverById.clear();
     this.api = null;
+    this.descriptionHistory = null;
     this.s = { ...this.s, connected: false, base: '', user: null, workspaceId: null, entries: [], projects: [], tags: [], clients: [], prefs: {}, syncError: null, authError: false, live: 'off' };
     this._emit();
   }
@@ -142,6 +146,32 @@ class Controller extends EventEmitter {
       this.s.syncError = null;
     } catch (e) { this._handleError(e); }
     this._emit();
+  }
+
+  async suggestEntryDescriptions(text, excludeId) {
+    if (typeof text !== 'string' || !text.trim()) return [];
+    const { api, s: { user, workspaceId } } = this;
+    if (!api || !user || !workspaceId) return [];
+    const matching = (entries) => suggestDescriptions(entries.filter((entry) =>
+      entry.workspace_id === workspaceId && entry.id !== excludeId && !entry.server_deleted_at), text, 6);
+    const local = matching(this.s.entries);
+    if (local.length >= 6 || !this.s.online) return local;
+
+    const now = this.now();
+    let history = this.descriptionHistory;
+    if (!history || history.api !== api || history.userId !== user.id || now >= history.expiresAt) {
+      const start = new Date(now - DESCRIPTION_HISTORY_DAYS * 86400000).toISOString();
+      const [end] = this._historyRange();
+      history = { api, userId: user.id, expiresAt: now + POLL_SAFETY_MS, entries: api.entries(start, end) };
+      this.descriptionHistory = history;
+    }
+    let older;
+    try { older = await history.entries; }
+    catch { older = []; }
+    if (this.api !== api || this.s.user?.id !== user.id || this.s.workspaceId !== workspaceId) return [];
+    const byId = new Map(older.map((entry) => [entry.id, entry]));
+    for (const entry of this.s.entries) byId.set(entry.id, entry);
+    return matching([...byId.values()]);
   }
 
   async createTag(name) {
