@@ -20,7 +20,7 @@ _ELIGIBLE = "/tt/v1/guest/eligible"
 
 def external_email(email: str) -> bool:
     return (re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) is not None
-            and not email.endswith("@" + auth.settings.allowed_domain.casefold()))
+            and not email.casefold().endswith("@" + auth.settings.allowed_domain.casefold()))
 
 
 def _workspace(invitation: dict | None, email: str) -> int | None:

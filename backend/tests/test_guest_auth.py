@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from app import auth
+from app import auth, guest_auth
 from app.seed import ORG, WID
 from app.timeutil import iso, now
 from test_portal_bridge import SECRET, signed_actor
@@ -26,6 +26,12 @@ def invite(client, admin, *, email=EMAIL, elevated=False):
     return client.post(f"/api/v9/organizations/{ORG}/invitations", headers=admin, json={
         "emails": [email], "workspaces": [{"workspace_id": WID, "admin": elevated}],
     })
+
+
+def test_external_email_excludes_mixed_case_internal_domain(monkeypatch):
+    monkeypatch.setattr(auth, "settings", replace(auth.settings, allowed_domain="Company.Test"))
+    assert not guest_auth.external_email("employee@COMPANY.TEST")
+    assert guest_auth.external_email("contractor@EXAMPLE.NET")
 
 
 def test_guest_eligibility_requires_new_explicit_invitation_and_signed_scope(client, admin, store, guest_bridge):
