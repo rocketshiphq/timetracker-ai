@@ -157,4 +157,22 @@ final class OfflineQueueTests: XCTestCase {
         _ = await reloaded.replay(using: FakeExecutor())
         XCTAssertTrue(OfflineQueue(fileURL: url).isEmpty)
     }
+
+    func testReplaySkipsCreateWhenItsServerIDWasAlreadySaved() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("tt-queue-\(UUID().uuidString)/queue.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let queue = OfflineQueue(fileURL: url)
+        let tempId = start(queue, "Already recorded")
+        var checkpoint = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        checkpoint["idMap"] = [String(tempId): 9001]
+        try JSONSerialization.data(withJSONObject: checkpoint).write(to: url)
+
+        let relaunched = OfflineQueue(fileURL: url)
+        relaunched.enqueue(.stop(id: tempId, workspaceId: 100, at: date("2026-10-22T09:00:00Z")))
+        let executor = FakeExecutor()
+        let outcome = await relaunched.replay(using: executor)
+        XCTAssertEqual(outcome, .synced(sent: 2))
+        XCTAssertEqual(executor.log, ["stop 9001"])
+        XCTAssertTrue(OfflineQueue(fileURL: url).isEmpty)
+    }
 }

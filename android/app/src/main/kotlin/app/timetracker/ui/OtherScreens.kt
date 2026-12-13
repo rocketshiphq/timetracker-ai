@@ -159,8 +159,10 @@ fun FavoritesScreen(vm: MainViewModel, state: RepoState) {
 @Composable
 fun ConnectScreen(vm: MainViewModel) {
     val ui by vm.connectUi.collectAsStateCompat()
+    val state by vm.state.collectAsStateCompat()
     var base by remember { mutableStateOf(BuildConfig.DEFAULT_API_BASE) }
     var token by remember { mutableStateOf("") }
+    var confirmHold by remember { mutableStateOf(false) }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
@@ -180,6 +182,18 @@ fun ConnectScreen(vm: MainViewModel) {
         Button({ vm.connect(base, token) }, enabled = token.isNotBlank() && !ui.busy, modifier = Modifier.fillMaxWidth().testTag("connect_button")) {
             Text(if (ui.busy) "Connecting…" else "Connect")
         }
+        if (state.pending > 0) {
+            TextButton({ confirmHold = true }, enabled = !ui.busy) { Text("Set pending changes aside") }
+        }
+    }
+    if (confirmHold) {
+        AlertDialog(
+            onDismissRequest = { confirmHold = false },
+            title = { Text("Set pending changes aside?") },
+            text = { Text("These changes will stay on this device. They will be held for recovery when you connect another account.") },
+            confirmButton = { TextButton({ confirmHold = false; vm.holdSignedOutChanges() }) { Text("Set aside") } },
+            dismissButton = { TextButton({ confirmHold = false }) { Text("Cancel") } },
+        )
     }
 }
 
@@ -238,6 +252,9 @@ fun SettingsScreen(
             )
         }
         SettingsCard("Offline queue") {
+            if (state.recoveryRequired) {
+                Text("Previous offline changes are saved on this device and held for recovery.")
+            }
             if (pending.isEmpty()) Text("Nothing waiting to sync.", modifier = Modifier.testTag("queue_empty"))
             else {
                 pending.take(5).forEach { Text("• ${it.op.summary}" + (it.lastError?.let { e -> " ($e)" } ?: ""), style = MaterialTheme.typography.bodySmall) }

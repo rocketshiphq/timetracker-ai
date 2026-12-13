@@ -1,13 +1,14 @@
 package app.timetracker.data
 
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -15,6 +16,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
+import java.io.IOException
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 
@@ -49,6 +51,7 @@ data class RepoState(
     val lastError: String? = null,
     val lastSyncAt: Instant? = null,
     val live: Boolean = false,
+    val recoveryRequired: Boolean = false,
 ) {
     val running: TimeEntry? get() = entries.firstOrNull { it.isRunning && !it.isDeleted }
 
@@ -66,6 +69,7 @@ private data class Cache(
     val tags: List<Tag> = emptyList(),
     val favorites: List<Favorite> = emptyList(),
     val prefs: JsonObject = JsonObject(emptyMap()),
+    val baseUrl: String? = null,
 )
 
 /**
@@ -86,17 +90,21 @@ class TimeRepository(
     private val _state = MutableStateFlow(RepoState())
     val state: StateFlow<RepoState> = _state.asStateFlow()
     private val syncMutex = Mutex()
+    private val connectionEpoch = MutableStateFlow(0L)
     @Volatile private var apiCache: Pair<Credentials, TimeTrackerApi>? = null
     @Volatile private var lastSyncEpoch: Long = 0
+    @Volatile private var cachedBaseUrl: String?
 
     init {
         val cache = store.get(CACHE_KEY)?.let { runCatching { TTJson.decodeFromString(Cache.serializer(), it) }.getOrNull() }
+        cachedBaseUrl = cache?.baseUrl
         _state.value = RepoState(
             connected = credentials.load() != null,
             user = cache?.user, workspaceId = cache?.workspaceId,
             entries = cache?.entries.orEmpty(), projects = cache?.projects.orEmpty(), clients = cache?.clients.orEmpty(),
             tags = cache?.tags.orEmpty(), favorites = cache?.favorites.orEmpty(), prefs = cache?.prefs ?: JsonObject(emptyMap()),
             pending = queue.count, lastError = queue.lastError,
+            recoveryRequired = queue.hasHeldChanges,
         )
     }
 
@@ -122,21 +130,54 @@ class TimeRepository(
             return Result.failure(ApiException(ApiException.Kind.NOT_CONFIGURED, message = "bad URL"))
         }
         return try {
-            val session = apiFactory(base, tok).session()
-            credentials.save(Credentials(base, tok))
-            apiCache = null
-            _state.update { it.copy(connected = true, authFailed = false, user = session.user, lastError = null) }
+            val candidate = Credentials(base, tok)
+            val candidateApi = apiFactory(base, tok)
+            val session = candidateApi.session()
+            syncMutex.withLock {
+                val saved = credentials.load()
+                val memberId = _state.value.user?.id
+                val sameAccount = (saved?.baseUrl ?: cachedBaseUrl) == base &&
+                    (memberId?.let { it == session.user.id } ?: (saved?.token == tok))
+                if (!sameAccount) {
+                    val knownOwner = cachedBaseUrl != null && memberId != null
+                    if (saved != null || (knownOwner && !queue.isEmpty)) {
+                        val message = if (queue.isEmpty) "Disconnect the current account before connecting another."
+                        else "Reconnect the account that recorded these changes and sync them before switching accounts."
+                        throw ApiException(ApiException.Kind.HTTP, 409, message)
+                    }
+                    if (queue.isEmpty) store.put(CACHE_KEY, null) else queue.holdForRecovery(CACHE_KEY)
+                    _state.value = RepoState(recoveryRequired = queue.hasHeldChanges)
+                }
+                credentials.save(candidate)
+                apiCache = candidate to candidateApi
+                cachedBaseUrl = base
+                _state.update { it.copy(connected = true, authFailed = false, user = session.user, lastError = null) }
+                connectionEpoch.update { it + 1 }
+            }
             refresh()
             Result.success(session)
         } catch (e: ApiException) {
             Result.failure(e)
+        } catch (e: IOException) {
+            Result.failure(IllegalStateException("Could not save your Time Tracker connection.", e))
         }
     }
 
-    fun disconnect() {
-        credentials.clear(); apiCache = null; queue.clear()
-        store.put(CACHE_KEY, null)
-        _state.value = RepoState()
+    suspend fun disconnect() = syncMutex.withLock {
+        queue.clear(CACHE_KEY)
+        credentials.clear()
+        apiCache = null
+        cachedBaseUrl = null
+        lastSyncEpoch = 0
+        _state.value = RepoState(recoveryRequired = queue.hasHeldChanges)
+        connectionEpoch.update { it + 1 }
+    }
+
+    suspend fun holdSignedOutChanges() = syncMutex.withLock {
+        if (credentials.load() != null || queue.isEmpty) return@withLock
+        queue.holdForRecovery(CACHE_KEY)
+        cachedBaseUrl = null
+        _state.value = RepoState(recoveryRequired = true)
     }
 
     // MARK: sync
@@ -146,7 +187,11 @@ class TimeRepository(
         runCatching {
             store.put(
                 CACHE_KEY,
-                TTJson.encodeToString(Cache.serializer(), Cache(s.user, s.workspaceId, s.entries, s.projects, s.clients, s.tags, s.favorites, s.prefs)),
+                TTJson.encodeToString(
+                    Cache.serializer(),
+                    Cache(s.user, s.workspaceId, s.entries, s.projects, s.clients, s.tags, s.favorites, s.prefs,
+                        credentials.load()?.baseUrl ?: cachedBaseUrl),
+                ),
             )
         }
     }
@@ -162,9 +207,9 @@ class TimeRepository(
     }
 
     /** Replays the offline queue. Safe to call from a worker or receiver. */
-    suspend fun flush(): ReplayOutcome {
-        val api = api() ?: return ReplayOutcome.Offline(queue.count)
-        return syncMutex.withLock { doFlush(api) }
+    suspend fun flush(): ReplayOutcome = syncMutex.withLock {
+        val api = api() ?: return@withLock ReplayOutcome.Offline(queue.count)
+        doFlush(api)
     }
 
     private suspend fun doFlush(api: TimeTrackerApi): ReplayOutcome {
@@ -186,8 +231,8 @@ class TimeRepository(
 
     /** Full reconciliation: flush the queue, then pull profile, metadata and recent entries. Returns true on success. */
     suspend fun refresh(): Boolean {
-        val api = api() ?: return false
         return syncMutex.withLock {
+            val api = api() ?: return@withLock false
             _state.update { it.copy(syncing = true) }
             try {
                 val outcome = doFlush(api)
@@ -243,29 +288,36 @@ class TimeRepository(
     }
 
     /** Foreground live updates over SSE; reconnects with backoff until cancelled. */
-    suspend fun runLive() {
+    suspend fun runLive() = connectionEpoch.collectLatest { epoch ->
+        val api = api() ?: return@collectLatest
         var backoff = 2_000L
-        while (scope.isActive) {
-            val api = api()
-            if (api == null) { delay(5_000); continue }
+        while (currentCoroutineContext().isActive) {
             val since = if (lastSyncEpoch > 0) lastSyncEpoch - 10 else clock().epochSecond - 60
             try {
-                _state.update { it.copy(live = true) }
+                syncMutex.withLock {
+                    if (connectionEpoch.value != epoch) return@collectLatest
+                    _state.update { it.copy(live = true) }
+                }
                 api.streamEntries(since).collect { list ->
-                    backoff = 2_000L
-                    lastSyncEpoch = clock().epochSecond
-                    if (queue.isEmpty) {
-                        _state.update { it.copy(entries = Totals.merge(it.entries, list), offline = false) }
-                        persist()
+                    syncMutex.withLock {
+                        if (connectionEpoch.value != epoch) return@withLock
+                        backoff = 2_000L
+                        lastSyncEpoch = clock().epochSecond
+                        if (queue.isEmpty) {
+                            _state.update { it.copy(entries = Totals.merge(it.entries, list), offline = false) }
+                            persist()
+                        }
                     }
                 }
             } catch (e: ApiException) {
                 if (e.kind == ApiException.Kind.UNAUTHORIZED) {
-                    _state.update { it.copy(authFailed = true, live = false) }
-                    return
+                    syncMutex.withLock {
+                        if (connectionEpoch.value == epoch) _state.update { it.copy(authFailed = true) }
+                    }
+                    return@collectLatest
                 }
             } finally {
-                _state.update { it.copy(live = false) }
+                if (connectionEpoch.value == epoch) _state.update { it.copy(live = false) }
             }
             delay(backoff)
             backoff = minOf(backoff * 2, 60_000L)
@@ -352,9 +404,9 @@ class TimeRepository(
     }
 
     /** Loads older entries (e.g. when browsing previous weeks) into the cache. */
-    suspend fun loadRange(from: Instant, to: Instant): Boolean {
-        val api = api() ?: return false
-        return try {
+    suspend fun loadRange(from: Instant, to: Instant): Boolean = syncMutex.withLock {
+        val api = api() ?: return@withLock false
+        try {
             val fetched = api.entries(from, to).filter { !it.isDeleted }
             if (queue.isEmpty) { _state.update { it.copy(entries = Totals.merge(it.entries, fetched)) }; persist() }
             true
@@ -378,9 +430,9 @@ class TimeRepository(
     fun startFavorite(f: Favorite): TimeEntry =
         startTimer(f.description.orEmpty(), f.projectId, f.tagIds.orEmpty(), f.billable ?: false)
 
-    private suspend fun runApi(block: suspend (TimeTrackerApi) -> Unit): Result<Unit> {
-        val api = api() ?: return Result.failure(ApiException(ApiException.Kind.NOT_CONFIGURED, message = ""))
-        return try {
+    private suspend fun runApi(block: suspend (TimeTrackerApi) -> Unit): Result<Unit> = syncMutex.withLock {
+        val api = api() ?: return@withLock Result.failure(ApiException(ApiException.Kind.NOT_CONFIGURED, message = ""))
+        try {
             block(api); Result.success(Unit)
         } catch (e: ApiException) {
             _state.update { it.copy(lastError = e.message) }
@@ -396,9 +448,11 @@ class TimeRepository(
     /** Reminder status passthrough for workers. */
     suspend fun reminderStatus(): ReminderStatus? = try { api()?.reminderStatus() } catch (_: ApiException) { null }
 
-    suspend fun freshPreferences(): JsonObject? = try {
-        api()?.preferences()?.also { p -> _state.update { it.copy(prefs = p) }; persist() }
-    } catch (_: ApiException) { null }
+    suspend fun freshPreferences(): JsonObject? = syncMutex.withLock {
+        try {
+            api()?.preferences()?.also { p -> _state.update { it.copy(prefs = p) }; persist() }
+        } catch (_: ApiException) { null }
+    }
 
     // Small string settings in the same store (e.g. reminder bookkeeping).
     fun setting(key: String): String? = store.get("setting.$key")

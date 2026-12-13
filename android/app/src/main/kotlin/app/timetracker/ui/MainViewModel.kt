@@ -54,11 +54,24 @@ class MainViewModel(
         viewModelScope.launch {
             _connect.update { it.copy(busy = true, error = null) }
             val r = repo.connect(base.ifBlank { defaultBase }, token)
-            _connect.update { it.copy(busy = false, error = r.exceptionOrNull()?.message) }
+            val error = r.exceptionOrNull()?.message
+            _connect.update { it.copy(busy = false, error = error) }
+            if (state.value.connected && error != null) _message.value = error
         }
     }
 
     fun refresh() { viewModelScope.launch { repo.refresh() } }
+
+    fun holdSignedOutChanges() {
+        viewModelScope.launch {
+            try {
+                repo.holdSignedOutChanges()
+                _connect.update { it.copy(error = null) }
+            } catch (_: java.io.IOException) {
+                _connect.update { it.copy(error = "Could not set the changes aside. They are still in the offline queue.") }
+            }
+        }
+    }
 
     fun suggestions(query: String): List<Suggestion> = Suggestions.forQuery(state.value.entries, query)
 
@@ -93,7 +106,15 @@ class MainViewModel(
 
     fun retryQueue() = repo.retryQueue()
     fun discardBlocking() = repo.discardBlocking()
-    fun disconnect() = repo.disconnect()
+    fun disconnect() {
+        viewModelScope.launch {
+            try {
+                repo.disconnect()
+            } catch (_: java.io.IOException) {
+                _message.value = "Could not clear offline storage. Your account is still connected."
+            }
+        }
+    }
 
     class Factory(private val repo: TimeRepository, private val defaultBase: String) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")

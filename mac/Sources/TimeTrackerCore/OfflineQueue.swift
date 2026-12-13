@@ -182,9 +182,12 @@ public final class OfflineQueue: @unchecked Sendable {
             do {
                 switch op {
                 case .create(let temp, let entry):
-                    let created = try await executor.create(entry)
-                    recordCreated(temp: temp, id: created.id)
-                    onCreated?(temp, created)
+                    // A prior replay may have saved the server ID just before the app quit.
+                    if resolve(temp) == temp {
+                        let created = try await executor.create(entry)
+                        recordCreated(temp: temp, id: created.id)
+                        onCreated?(temp, created)
+                    }
                 case .stop(let id, let ws, let at):
                     if id < 0 { throw APIError.http(status: 400, message: "Unresolved temporary id") }
                     _ = try await executor.stop(workspaceId: ws, id: id, at: at)

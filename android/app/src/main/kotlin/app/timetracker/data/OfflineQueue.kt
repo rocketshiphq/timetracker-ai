@@ -13,12 +13,14 @@ import java.util.UUID
 interface KeyValueStore {
     fun get(key: String): String?
     fun put(key: String, value: String?)
+    fun putAll(values: Map<String, String?>)
 }
 
 class MemoryStore : KeyValueStore {
     private val map = HashMap<String, String>()
     @Synchronized override fun get(key: String): String? = map[key]
     @Synchronized override fun put(key: String, value: String?) { if (value == null) map.remove(key) else map[key] = value }
+    @Synchronized override fun putAll(values: Map<String, String?>) { values.forEach { (key, value) -> put(key, value) } }
 }
 
 /**
@@ -94,6 +96,7 @@ class OfflineQueue(private val store: KeyValueStore = MemoryStore(), private val
     val isEmpty: Boolean get() = count == 0
     val lastError: String? get() = synchronized(lock) { items.firstOrNull()?.lastError }
     val idMapping: Map<Long, Long> get() = synchronized(lock) { idMap.toMap() }
+    val hasHeldChanges: Boolean get() = store.get("$key.recovery") != null
 
     fun allocateTempId(): Long = synchronized(lock) { val id = nextTempId; nextTempId -= 1; save(); id }
     fun resolve(id: Long): Long = synchronized(lock) { idMap[id] ?: id }
@@ -154,7 +157,23 @@ class OfflineQueue(private val store: KeyValueStore = MemoryStore(), private val
 
     /** Discard the first (blocking) item, e.g. after a permanent failure the user chose to drop. */
     fun dropFirst() = synchronized(lock) { if (items.isNotEmpty()) items.removeAt(0); save() }
-    fun clear() = synchronized(lock) { items.clear(); idMap.clear(); save() }
+    fun clear(cacheKey: String) = synchronized(lock) {
+        store.putAll(mapOf(key to null, cacheKey to null))
+        items.clear()
+        idMap.clear()
+    }
+
+    fun holdForRecovery(cacheKey: String) = synchronized(lock) {
+        val recoveryKey = "$key.recovery" + if (hasHeldChanges) ".${UUID.randomUUID()}" else ""
+        store.putAll(mapOf(
+            recoveryKey to encode(),
+            "$recoveryKey.cache" to store.get(cacheKey),
+            key to null,
+            cacheKey to null,
+        ))
+        items.clear()
+        idMap.clear()
+    }
 
     private fun remap(op: QueuedOperation): QueuedOperation = when (op) {
         is QueuedOperation.Create -> op
@@ -209,8 +228,12 @@ class OfflineQueue(private val store: KeyValueStore = MemoryStore(), private val
     }
 
     private fun save() {
-        runCatching { store.put(key, TTJson.encodeToString(Persisted.serializer(), Persisted(items.toList(), idMap.toMap(), nextTempId))) }
+        runCatching { store.put(key, encode()) }
     }
+
+    private fun encode() = TTJson.encodeToString(
+        Persisted.serializer(), Persisted(items.toList(), idMap.toMap(), nextTempId),
+    )
 
     private fun load() {
         val raw = store.get(key) ?: return

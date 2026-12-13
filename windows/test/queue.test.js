@@ -91,6 +91,23 @@ test('ops queued against a temp id after the create was sent are remapped', asyn
   assert.deepEqual(ex2.calls[0], ['stop', 1000, 'later']);
 });
 
+test('relaunch skips a create whose server ID was already saved', async () => {
+  let saved;
+  const queue = new OfflineQueue({ save: (snapshot) => { saved = structuredClone(snapshot); } });
+  const tempId = queue.allocateTempId();
+  queue.enqueue({ type: 'create', tempId, entry: E() });
+  queue.enqueue({ type: 'delete', id: 8, workspaceId: 7 });
+  let checkpoint;
+  await queue.replay(fakeExec(), () => { checkpoint = saved; });
+  const relaunched = new OfflineQueue({ load: () => checkpoint });
+  assert.equal(relaunched.resolve(tempId), 1000);
+  relaunched.enqueue({ type: 'stop', id: tempId, workspaceId: 7, at: '2026-10-22T10:00:00Z' });
+
+  const executor = fakeExec();
+  assert.equal((await relaunched.replay(executor)).status, 'synced');
+  assert.deepEqual(executor.calls, [['delete', 8], ['stop', 1000, '2026-10-22T10:00:00Z']]);
+});
+
 test('transient failure keeps items and reports offline; later replay succeeds', async () => {
   const q = new OfflineQueue();
   q.enqueue({ type: 'delete', id: 1, workspaceId: 7 });

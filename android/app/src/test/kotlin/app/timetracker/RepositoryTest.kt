@@ -3,12 +3,16 @@ package app.timetracker
 import app.timetracker.data.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.IOException
 import java.time.Instant
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -160,6 +164,115 @@ class RepositoryTest {
         assertNull(creds.load())
     }
 
+    @Test fun reconnectKeepsPendingChangesWithTheirAccountAfterRelaunch() = runTest {
+        val originalCredentials = Credentials("https://api.example.com", "original")
+        val credentials = MemoryCredentialStore(originalCredentials)
+        val store = MemoryStore()
+        val original = FakeApi()
+        val otherMember = FakeApi().apply { user = user.copy(id = 8) }
+        val otherServer = FakeApi()
+        fun reopen() = TimeRepository(
+            store, credentials,
+            { base, token ->
+                when {
+                    base != originalCredentials.baseUrl -> otherServer
+                    token == "other-member" -> otherMember
+                    else -> original
+                }
+            },
+            backgroundScope, clock = { now }, autoFlush = false,
+        )
+
+        val first = reopen()
+        assertTrue(first.refresh())
+        original.offline = true
+        first.startTimer("Pending work")
+        assertEquals(ReplayOutcome.Offline(1), first.flush())
+
+        val relaunched = reopen()
+        assertTrue(relaunched.connect(originalCredentials.baseUrl, "other-member").isFailure)
+        assertTrue(relaunched.connect("https://other.example.com", "other-server").isFailure)
+        assertEquals(listOf("session"), otherMember.calls)
+        assertEquals(listOf("session"), otherServer.calls)
+        assertEquals(originalCredentials, credentials.load())
+        assertEquals("Pending work", relaunched.state.value.running?.description)
+        assertEquals(1, relaunched.queue.count)
+
+        credentials.clear()
+        val restored = reopen()
+        assertTrue(restored.connect(originalCredentials.baseUrl, "other-member").isFailure)
+        original.offline = false
+        assertTrue(restored.connect(originalCredentials.baseUrl, "renewed").isSuccess)
+        assertEquals("renewed", credentials.load()?.token)
+        assertEquals("Pending work", original.serverEntries.single().description)
+        assertTrue(restored.queue.isEmpty)
+    }
+
+    @Test fun failedQueueClearDoesNotDisconnectTheOwner() = runTest {
+        val memory = MemoryStore()
+        var failWrites = false
+        val store = object : KeyValueStore by memory {
+            override fun putAll(values: Map<String, String?>) {
+                if (failWrites) throw IOException("Storage unavailable")
+                memory.putAll(values)
+            }
+        }
+        val originalCredentials = Credentials("https://api.example.com", "first")
+        val credentials = MemoryCredentialStore(originalCredentials)
+        val repository = repo(store = store, creds = credentials)
+        assertTrue(repository.refresh())
+        repository.startTimer("Pending work")
+        failWrites = true
+
+        assertTrue(runCatching { repository.disconnect() }.isFailure)
+        assertEquals(originalCredentials, credentials.load())
+        assertTrue(repository.state.value.connected)
+        assertEquals(1, repository.queue.count)
+        assertEquals(1, OfflineQueue(memory).count)
+    }
+
+    @Test fun unownedLegacyQueueIsPreservedWithoutBlockingSignIn() = runTest {
+        val store = MemoryStore()
+        val originalCredentials = Credentials("https://api.example.com", "first")
+        val credentials = MemoryCredentialStore(originalCredentials)
+        val previous = repo(store = store, creds = credentials)
+        assertTrue(previous.refresh())
+        previous.startTimer("Pending work")
+        val legacyQueue = store.get("queue")
+        val cache = TTJson.parseToJsonElement(requireNotNull(store.get("cache"))).jsonObject
+        store.put("cache", JsonObject(cache - "baseUrl").toString())
+        credentials.clear()
+
+        val replacement = FakeApi().apply { user = user.copy(id = 8) }
+        val relaunched = repo(replacement, store, credentials)
+        assertTrue(relaunched.connect(originalCredentials.baseUrl, "second").isSuccess)
+        assertTrue(relaunched.state.value.connected)
+        assertTrue(relaunched.state.value.recoveryRequired)
+        assertTrue(relaunched.queue.isEmpty)
+        assertTrue(replacement.serverEntries.isEmpty())
+        assertEquals(legacyQueue, store.get("queue.recovery"))
+    }
+
+    @Test fun signedOutMemberCanSetPendingChangesAside() = runTest {
+        val store = MemoryStore()
+        val credentials = MemoryCredentialStore(Credentials("https://api.example.com", "first"))
+        val previous = repo(store = store, creds = credentials)
+        assertTrue(previous.refresh())
+        previous.startTimer("Pending work")
+        val pendingQueue = store.get("queue")
+        credentials.clear()
+
+        val replacement = FakeApi().apply { user = user.copy(id = 8) }
+        val relaunched = repo(replacement, store, credentials)
+        assertTrue(relaunched.connect("https://api.example.com", "second").isFailure)
+        relaunched.holdSignedOutChanges()
+        assertTrue(relaunched.connect("https://api.example.com", "second").isSuccess)
+        assertTrue(relaunched.state.value.recoveryRequired)
+        assertTrue(relaunched.queue.isEmpty)
+        assertEquals(pendingQueue, store.get("queue.recovery"))
+        assertTrue(replacement.serverEntries.isEmpty())
+    }
+
     @Test fun favoritesAddStartRemove() = runTest {
         val api = FakeApi().apply { serverEntries += entry(1, description = "fav me", projectId = 10) }
         val r = repo(api); r.refresh()
@@ -181,6 +294,38 @@ class RepositoryTest {
         runCurrent()
         assertEquals("from web", r.state.value.running?.description)
         assertEquals("edited elsewhere", r.state.value.entries.first { it.id == 1L }.description)
+    }
+
+    @Test fun accountSwitchStopsThePreviousLiveStream() = runTest {
+        val originalCredentials = Credentials("https://api.example.com", "first")
+        val credentials = MemoryCredentialStore(originalCredentials)
+        val originalEvents = MutableSharedFlow<List<TimeEntry>>()
+        val replacementEvents = MutableSharedFlow<List<TimeEntry>>()
+        val original = object : TimeTrackerApi by FakeApi() {
+            override fun streamEntries(sinceEpoch: Long) = originalEvents
+        }
+        val replacementApi = FakeApi().apply { user = user.copy(id = 8) }
+        val replacement = object : TimeTrackerApi by replacementApi {
+            override fun streamEntries(sinceEpoch: Long) = replacementEvents
+        }
+        val repository = TimeRepository(
+            MemoryStore(), credentials, { _, token -> if (token == "first") original else replacement },
+            backgroundScope, clock = { now }, autoFlush = false,
+        )
+        assertTrue(repository.refresh())
+        backgroundScope.launch { repository.runLive() }
+        runCurrent()
+        assertEquals(1, originalEvents.subscriptionCount.value)
+
+        repository.disconnect()
+        assertTrue(repository.connect(originalCredentials.baseUrl, "second").isSuccess)
+        runCurrent()
+        originalEvents.emit(listOf(entry(5, description = "Previous account")))
+        replacementEvents.emit(listOf(entry(8, description = "Current account")))
+        runCurrent()
+
+        assertEquals(0, originalEvents.subscriptionCount.value)
+        assertEquals(listOf("Current account"), repository.state.value.entries.map { it.description })
     }
 
     @Test fun liveEventsDeleteEntries() = runTest {

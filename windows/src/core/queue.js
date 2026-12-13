@@ -119,10 +119,13 @@ class OfflineQueue {
       const op = this._remap(this.items[0].op);
       try {
         if (op.type === 'create') {
-          const created = await executor.create(op.entry);
-          this.idMap[op.tempId] = created.id;
-          this.persist();
-          if (onCreated) onCreated(op.tempId, created);
+          // A prior replay may have saved the server ID just before the app quit.
+          if (this.resolve(op.tempId) === op.tempId) {
+            const created = await executor.create(op.entry);
+            this.idMap[op.tempId] = created.id;
+            this.persist();
+            if (onCreated) onCreated(op.tempId, created);
+          }
         } else if (op.type === 'stop') {
           if (op.id < 0) throw new ApiError('http', 'Unresolved temporary id', 400);
           await executor.stop(op.workspaceId, op.id, op.at);

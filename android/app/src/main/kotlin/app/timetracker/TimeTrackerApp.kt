@@ -19,14 +19,12 @@ import app.timetracker.work.Notifier
 import app.timetracker.work.Scheduler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.ConcurrentHashMap
 
@@ -35,8 +33,6 @@ private val Context.ttDataStore by preferencesDataStore(name = "timetracker")
 /** Non-secret persistence (offline queue, cache, settings) on DataStore, with a synchronous read-through map. */
 class DataStoreKeyValueStore(private val context: Context) : KeyValueStore {
     private val cache = ConcurrentHashMap<String, String>()
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private val writer = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
     init {
         val snapshot = runBlocking { context.ttDataStore.data.first() }
@@ -45,13 +41,20 @@ class DataStoreKeyValueStore(private val context: Context) : KeyValueStore {
 
     override fun get(key: String): String? = cache[key]
 
-    override fun put(key: String, value: String?) {
-        if (value == null) cache.remove(key) else cache[key] = value
-        writer.launch {
-            context.ttDataStore.edit { p ->
-                val k = stringPreferencesKey(key)
-                if (value == null) p.remove(k) else p[k] = value
+    override fun put(key: String, value: String?) = putAll(mapOf(key to value))
+
+    @Synchronized
+    override fun putAll(values: Map<String, String?>) {
+        runBlocking {
+            context.ttDataStore.edit { preferences ->
+                values.forEach { (key, value) ->
+                    val preference = stringPreferencesKey(key)
+                    if (value == null) preferences.remove(preference) else preferences[preference] = value
+                }
             }
+        }
+        values.forEach { (key, value) ->
+            if (value == null) cache.remove(key) else cache[key] = value
         }
     }
 }
