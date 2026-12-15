@@ -5,6 +5,8 @@ webhooks apply uniformly whichever API (v9, web, Mac, Slack, import) is used.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -33,8 +35,8 @@ def workspace(store: Store, wid: int) -> dict:
     return ws
 
 
-def membership(store: Store, wid: int, uid: int) -> dict | None:
-    for m in store.list("workspace_users", wid=int(wid), uid=int(uid)):
+def membership(store: Store, wid: int, uid: int, *, fresh: bool = False) -> dict | None:
+    for m in store.list("workspace_users", wid=int(wid), uid=int(uid), fresh=fresh):
         return m
     return None
 
@@ -52,8 +54,8 @@ def is_admin(store: Store, wid: int, user: dict, *, fresh: bool = False) -> bool
                 and (m.get("admin") or m.get("role") in ("admin", "owner")))
 
 
-def require_member(store: Store, wid: int, user: dict) -> dict:
-    m = membership(store, wid, user["id"])
+def require_member(store: Store, wid: int, user: dict, *, fresh: bool = False) -> dict:
+    m = membership(store, wid, user["id"], fresh=fresh)
     if not user.get("active", True) or not m or not m.get("active", True) or m.get("inactive"):
         raise ApiError(403, "Incorrect username and/or password")
     return m
@@ -270,8 +272,8 @@ def ser_time_entry(te: dict, tag_names: dict[int, str] | None = None, meta: dict
     return out
 
 
-def tag_name_map(store: Store, wid: int) -> dict[int, str]:
-    return {t["id"]: t["name"] for t in store.list("tags", workspace_id=int(wid))}
+def tag_name_map(store: Store, wid: int, *, fresh: bool = False) -> dict[int, str]:
+    return {t["id"]: t["name"] for t in store.list("tags", workspace_id=int(wid), fresh=fresh)}
 
 
 # ----------------------------------------------------------------------------- rates
@@ -357,17 +359,21 @@ def running_entry(store: Store, user_id: int) -> dict | None:
     return next(iter(running_entries(store, user_id)), None)
 
 
-def _resolve_tags(store: Store, wid: int, user: dict, body: dict, current: list[int]) -> list[int]:
+def _resolve_tags(store: Store, wid: int, user: dict, body: dict, current: list[int],
+                  *, new_tags: list[dict] | None = None) -> list[int]:
     tag_ids = list(body.get("tag_ids") if body.get("tag_ids") is not None else current)
     names = body.get("tags")
     if names:
-        existing = {t["name"].lower(): t["id"] for t in store.list("tags", workspace_id=int(wid))}
+        existing = {t["name"].lower(): t["id"] for t in store.list("tags", workspace_id=int(wid),
+                                                                 fresh=new_tags is not None)}
         for name in names:
             tid = existing.get(name.lower())
             if tid is None:
                 if user.get("time_tracker_guest"):
                     raise ApiError(403, "Guests can use existing tags")
-                tid = create_tag(store, wid, user, {"name": name})["id"]
+                tag = create_tag(store, wid, user, {"name": name}, pending=new_tags)
+                tid = tag["id"]
+                existing[name.lower()] = tid
             if tid not in tag_ids:
                 tag_ids.append(tid)
     return tag_ids
@@ -380,9 +386,10 @@ def _validate_project(store: Store, wid: int, user: dict, pid: int | None) -> di
     p = store.get("projects", pid)
     if not p or p["workspace_id"] != int(wid) or p.get("server_deleted_at"):
         raise ApiError(400, "Project not found")
-    vis = visible_project_ids(store, wid, user)
-    if vis is not None and pid not in vis:
-        raise ApiError(403, "You don't have access to this project")
+    if p.get("is_private") and not is_admin(store, wid, user):
+        grants = store.list("project_users", user_id=user["id"], workspace_id=int(wid), project_id=pid)
+        if not grants:
+            raise ApiError(403, "You don't have access to this project")
     return p
 
 
@@ -396,6 +403,15 @@ def _target_user(store: Store, wid: int, actor: dict, body: dict, current_uid: i
 
 def create_time_entry(store: Store, wid: int, actor: dict, body: dict, source: str = "api") -> dict:
     """POST /workspaces/{wid}/time_entries. Negative duration (or no stop/duration) starts a timer."""
+    te, recipients = _prepare_time_entry(store, wid, actor, body, source)
+    store.put("time_entries", te)
+    events.emit(store, wid, actor, "created", "time_entry", None, te)
+    _create_share_invitations(store, wid, actor, te, recipients)
+    return te
+
+
+def _prepare_time_entry(store: Store, wid: int, actor: dict, body: dict, source: str,
+                        *, new_tags: list[dict] | None = None) -> tuple[dict, set[int]]:
     wid = int(wid)
     ws = workspace(store, wid)
     require_member(store, wid, actor)
@@ -436,16 +452,124 @@ def create_time_entry(store: Store, wid: int, actor: dict, body: dict, source: s
         "id": store.next_id(), "workspace_id": wid, "user_id": uid,
         "project_id": project["id"] if project else None, "task_id": body.get("task_id"),
         "description": (body.get("description") or "").strip(), "billable": bool(billable),
-        "tag_ids": _resolve_tags(store, wid, actor, body, []), "start_ts": ts(start), "stop_ts": stop_ts,
+        "tag_ids": _resolve_tags(store, wid, actor, body, [], new_tags=new_tags),
+        "start_ts": ts(start), "stop_ts": stop_ts,
         "duration": duration, "running": running, "duronly": bool(body.get("duronly", True)),
         "created_with": body.get("created_with") or source, "at_ts": t.timestamp(), "created_ts": t.timestamp(),
         "deleted_ts": None, "source": "timetracker", "toggl_id": None,
     }
     if not running:
         assert_required_fields(ws, te)
-    store.put("time_entries", te)
-    events.emit(store, wid, actor, "created", "time_entry", None, te)
-    _create_share_invitations(store, wid, actor, te, recipients)
+    return te, recipients
+
+
+OFFLINE_CREATE_RECEIPTS = "offline_create_receipts"
+OFFLINE_CREATE_FIELDS = (set(TE_FIELDS) | {"client_id"}) - {"user_id", "shared_with_user_ids", "start_date"}
+
+
+class _ReplayCreateReads:
+    """Keep the live policy reads from create validation for the atomic write."""
+
+    def __init__(self, store: Store):
+        self.store = store
+        self.docs: dict[tuple[str, Any], dict | None] = {}
+        self.queries: dict[tuple[str, tuple], list[dict]] = {}
+
+    def get(self, kind, id, *, fresh=False):
+        key = (kind, id)
+        if key not in self.docs:
+            self.docs[key] = self.store.get(kind, id, fresh=True)
+        return self.docs[key]
+
+    def list(self, kind, *, fresh=False, **filters):
+        key = (kind, tuple(sorted(filters.items())))
+        if key not in self.queries:
+            self.queries[key] = self.store.list(kind, fresh=True, **filters)
+        return self.queries[key]
+
+    def next_id(self):
+        return self.store.next_id()
+
+    def commit(self, writes):
+        reads = [(kind, id, expected, None) for (kind, id), expected in self.docs.items()]
+
+        def by_id(rows):
+            return {row["id"]: row for row in rows}
+
+        guards = [
+            (kind, dict(filters), lambda rows, expected=by_id(expected): by_id(rows) == expected)
+            for (kind, filters), expected in self.queries.items()
+        ]
+        return self.store.compare_and_put([*reads, *writes], guards=guards)
+
+
+def _replay_account(store: Store, wid: int, actor: dict) -> dict:
+    account = store.get("users", actor["id"], fresh=True)
+    if not account:
+        raise ApiError(403, "An active Time Tracker account is required")
+    require_member(store, wid, account, fresh=True)
+    return account
+
+
+def _replayed_entry(store: Store, key: str, fingerprint: str, wid: int, uid: int) -> dict | None:
+    receipt = store.get(OFFLINE_CREATE_RECEIPTS, key)
+    if receipt is None:
+        return None
+    if receipt["fingerprint"] != fingerprint:
+        raise ApiError(409, "This offline ID was already used with a different time entry")
+    entry = store.get("time_entries", receipt["entry_id"])
+    if not entry or entry.get("deleted_ts") or entry["workspace_id"] != wid or entry["user_id"] != uid:
+        raise ApiError(410, "The time entry recorded for this offline ID is no longer available")
+    return entry
+
+
+def replay_time_entry_create(store: Store, wid: int, actor: dict, body: dict, offline_id: str) -> dict:
+    reads = _ReplayCreateReads(store)
+    account = _replay_account(reads, wid, actor)
+    uid = account["id"]
+    if body.get("user_id") is not None and str(body["user_id"]) != str(uid):
+        raise ApiError(403, "Offline replay can only create your own time entries")
+    if body.get("shared_with_user_ids") not in (None, []):
+        raise ApiError(403, "Offline replay cannot share time entries")
+    if body.get("workspace_id") is not None and str(body["workspace_id"]) != str(wid):
+        raise ApiError(400, "workspace_id does not match the URL")
+
+    canonical = _canonical_references(body)
+    fields = {k: v for k, v in canonical.items() if k in OFFLINE_CREATE_FIELDS}
+    try:
+        fingerprint = hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                                     .encode()).hexdigest()
+    except ValueError as exc:
+        raise ApiError(400, "Invalid time entry payload") from exc
+    key = f"{wid}:{uid}:{offline_id}"
+    existing = _replayed_entry(store, key, fingerprint, wid, uid)
+    if existing is not None:
+        return existing
+
+    new_tags: list[dict] = []
+    current_actor = {**account, "time_tracker_guest": actor.get("time_tracker_guest", False)}
+    try:
+        te, _ = _prepare_time_entry(reads, wid, current_actor, canonical, "api", new_tags=new_tags)
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise ApiError(400, "Invalid time entry payload") from exc
+    receipt = {"id": key, "entry_id": te["id"], "fingerprint": fingerprint}
+    created = [*(("tag", tag) for tag in new_tags), ("time_entry", te)]
+    audit = [events.audit_record(store.next_id(), wid, current_actor, "created", kind, None, row)
+             for kind, row in created]
+    if not reads.commit([
+        (OFFLINE_CREATE_RECEIPTS, key, None, receipt),
+        ("time_entries", te["id"], None, te),
+        *(("tags", tag["id"], None, tag) for tag in new_tags),
+        *(("audit_log", row["id"], None, row) for row in audit),
+    ]):
+        _replay_account(store, wid, actor)
+        existing = _replayed_entry(store, key, fingerprint, wid, uid)
+        if existing is None:
+            raise ApiError(503, "Workspace access changed during offline replay. Try again.")
+        return existing
+
+    for kind, row in created:
+        events.dispatch_webhooks(store, wid, current_actor, "created", kind, row)
     return te
 
 
@@ -890,7 +1014,7 @@ def simple_delete(store: Store, kind: str, wid: int, actor: dict, id: int, admin
     events.emit(store, int(wid), actor, "deleted", entity or kind.rstrip("s"), doc, None)
 
 
-def create_tag(store: Store, wid: int, actor: dict, body: dict) -> dict:
+def create_tag(store: Store, wid: int, actor: dict, body: dict, *, pending: list[dict] | None = None) -> dict:
     require_member(store, wid, actor)
     ws = workspace(store, wid)
     if ws.get("only_admins_may_create_tags") and not is_admin(store, wid, actor):
@@ -898,7 +1022,12 @@ def create_tag(store: Store, wid: int, actor: dict, body: dict) -> dict:
     name = (body.get("name") or "").strip()
     if not name:
         raise ApiError(400, "Tag name must not be empty")
-    for t in store.list("tags", workspace_id=int(wid)):
+    for t in [*store.list("tags", workspace_id=int(wid), fresh=pending is not None), *(pending or [])]:
         if t["name"].lower() == name.lower():
             return t
-    return simple_create(store, "tags", wid, actor, {"workspace_id": int(wid), "name": name, "deleted_at": None}, entity="tag")
+    doc = {"workspace_id": int(wid), "name": name, "deleted_at": None}
+    if pending is None:
+        return simple_create(store, "tags", wid, actor, doc, entity="tag")
+    tag = _touch({"id": store.next_id(), **doc, "creator_id": actor["id"]})
+    pending.append(tag)
+    return tag

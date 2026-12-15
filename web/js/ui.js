@@ -155,7 +155,9 @@ export function popover(anchor, content, { align = 'left', onClose, width } = {}
   closePopovers();
   const panel = h('div.popover', { role: 'dialog' }, content);
   if (width) panel.style.minWidth = width + 'px';
-  document.body.append(panel);
+  // A modal dialog makes everything outside it inert, including body-level pickers.
+  const dialog = anchor.closest?.('dialog[open]');
+  (dialog || document.body).append(panel);
   const place = () => {
     const r = anchor.getBoundingClientRect();
     const pw = panel.offsetWidth, ph = panel.offsetHeight;
@@ -164,11 +166,13 @@ export function popover(anchor, content, { align = 'left', onClose, width } = {}
     let top = r.bottom + 4;
     if (top + ph > window.innerHeight - 8 && r.top - ph - 4 > 8) top = r.top - ph - 4;
     panel.style.left = left + 'px';
-    panel.style.top = top + 'px';
+    panel.style.top = Math.max(8, Math.min(top, window.innerHeight - ph - 8)) + 'px';
   };
   place();
   const close = () => {
+    clearTimeout(listen);
     panel.remove();
+    dialog?.removeEventListener('close', close);
     document.removeEventListener('mousedown', outside, true);
     document.removeEventListener('keydown', esc, true);
     window.removeEventListener('resize', place);
@@ -176,8 +180,15 @@ export function popover(anchor, content, { align = 'left', onClose, width } = {}
     onClose && onClose();
   };
   const outside = (e) => { if (!panel.contains(e.target) && !anchor.contains(e.target)) close(); };
-  const esc = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); anchor.focus && anchor.focus(); } };
-  setTimeout(() => document.addEventListener('mousedown', outside, true));
+  const esc = (e) => {
+    if (e.key !== 'Escape' || (dialog && !dialog.contains(e.target))) return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+    anchor.focus?.();
+  };
+  const listen = setTimeout(() => document.addEventListener('mousedown', outside, true));
+  dialog?.addEventListener('close', close);
   document.addEventListener('keydown', esc, true);
   window.addEventListener('resize', place);
   activePopover = { close };

@@ -322,6 +322,73 @@ test('Play, describe, start another timer and stop the chosen older timer', asyn
   }
 }));
 
+test('Running project drafts survive refresh and save or stop only the selected timer', async (t) => withCalendar(t, async ({ cache, refreshCurrent, state }) => {
+  const { createTimerBar } = await import('../js/timerbar.js');
+  const prior = { session: state.session, online: state.online, wid: state.wid, user: state.user, tasks: state.tasks };
+  Object.assign(state, { session: { workspaces: [] }, online: true, wid: 1, user: { id: 19 },
+    tasks: [{ id: 3, project_id: 1, name: 'Design' }] });
+  document.body = new Element();
+  document.addEventListener = document.removeEventListener = () => {};
+  globalThis.window = { innerWidth: 900, innerHeight: 600, addEventListener() {}, removeEventListener() {} };
+  const fields = { description: 'Call', user_id: 19, workspace_id: 1, task_id: null };
+  cache.set(1, entry(1, null, '2026-11-16T09:00:00Z', null, fields));
+  cache.set(2, entry(2, 2, '2026-11-16T10:00:00Z', null, fields));
+  refreshCurrent();
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async (url, { method, body }) => {
+    const data = body && JSON.parse(body);
+    writes.push({ method, url, data });
+    const current = cache.get(1);
+    const stop = new URL(url, 'http://localhost').searchParams.get('at');
+    return Response.json(method === 'PUT' ? { ...current, ...data } : { ...current, stop, duration: 60 });
+  });
+  const bar = createTimerBar();
+  try {
+    const [newer, older] = bar.el.querySelectorAll('.tb-running-row');
+    const pick = older.querySelector('.tb-running-pick');
+    const save = older.children[older.children.indexOf(pick) + 1];
+    assert.equal(save.textContent, 'Save');
+    assert.equal(save.disabled, true);
+    pick.listeners.click();
+    document.body.children.at(-1).querySelector('.picker-task').listeners.click();
+    cache.set(1, { ...cache.get(1) });
+    refreshCurrent();
+    assert.equal(older.querySelector('.tb-running-project').textContent, 'Studio / Design');
+    assert.equal(newer.querySelector('.tb-running-project').textContent, 'Planning');
+    assert.equal(save.disabled, false);
+    assert.equal(writes.length, 0);
+    await older.listeners.submit({ preventDefault() {} });
+    assert.equal(save.disabled, true);
+    assert.equal(writes[0].data.project_id, 1);
+    assert.equal(writes[0].data.task_id, 3);
+    assert.equal(writes[0].data._billable_on_assignment, true);
+    assert.equal('description' in writes[0].data, false);
+    assert.equal(state.running.length, 2);
+    pick.listeners.click();
+    const options = document.body.children.at(-1).querySelectorAll('.picker-row');
+    options.find((option) => option.textContent === 'Planning').listeners.click();
+    const input = older.querySelector('.tb-running-name');
+    input.value = 'New description'; input.listeners.input();
+    await older.querySelector('.btn-danger').listeners.click();
+    assert.deepEqual(writes.map((w) => [w.method, w.url.split('/time_entries/')[1].split('?')[0]]),
+      [['PUT', '1'], ['PUT', '1'], ['PATCH', '1/stop']]);
+    assert.equal(writes[1].data.project_id, 2);
+    assert.equal(writes[1].data.task_id, null);
+    assert.equal(writes[1].data.description, 'New description');
+    assert.deepEqual(state.running.map((e) => e.id), [2]);
+    newer.querySelector('.tb-running-pick').listeners.click();
+    const picker = document.body.children.at(-1);
+    const remove = t.mock.method(picker, 'remove');
+    cache.delete(2);
+    refreshCurrent();
+    assert.equal(remove.mock.callCount(), 1);
+  } finally {
+    bar.destroy();
+    Object.assign(state, prior);
+    delete globalThis.window;
+  }
+}));
+
 test('zoom scales a short entry, hour lines and scroll position together', async (t) => withCalendar(t, ({ container, cache, selectDays }) => {
   cache.set(1, entry(1, 1, '2026-11-16T10:00:00Z', '2026-11-16T10:20:00Z'));
   selectDays(['2026-11-16']);

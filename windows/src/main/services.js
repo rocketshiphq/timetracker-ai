@@ -45,8 +45,9 @@ class IdleService {
     if (ev.type === 'returned') {
       const cur = this.controller.current;
       if (!cur || this.pending) return;
-      this.pending = { period: ev.period, entry: { ...cur } };
-      this.onPrompt(this.pending);
+      const notice = { period: ev.period, entry: { ...cur } };
+      this.pending = { ...notice, api: this.controller.api, queue: this.controller.queue };
+      this.onPrompt(notice);
     }
   }
 
@@ -55,7 +56,9 @@ class IdleService {
     const p = this.pending;
     if (!p) return [];
     this.pending = null;
-    const entry = this.controller.state.entries.find((e) => e.id === p.entry.id);
+    if (p.api !== this.controller.api || p.queue !== this.controller.queue) return [];
+    const id = p.queue.resolve(p.entry.id);
+    const entry = this.controller.state.entries.find((e) => e.id === id && e.workspace_id === p.entry.workspace_id);
     if (!entry || (entry.stop && action !== 'keep')) return [];
     const ops = planIdle(action, entry, p.period, this.now());
     await this.controller.applyIdlePlan(ops);

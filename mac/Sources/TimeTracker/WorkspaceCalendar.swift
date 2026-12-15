@@ -10,13 +10,14 @@ struct WorkspaceCalendar: View {
     @Binding var selectedDate: Date
 
     @State private var pastDay: RecentEntryDay?
+    @State private var pastDayAccount: UUID?
     @State private var loadFailed = false
     @State private var refreshCount = 0
     @State private var saving = false
     @State private var editError: String?
     @State private var newSelection: Selection?
 
-    @State private var splitEntry: TTTimeEntry?
+    @State private var splitEntry: ScopedTimeEntry?
     @State private var splitting = false
     @State private var splitMinute: Date?
     @AppStorage("calendarZoomLevel") private var zoomLevel = 0
@@ -24,6 +25,7 @@ struct WorkspaceCalendar: View {
 
     private struct Selection: Identifiable {
         let span: DateInterval
+        let account: UUID
         var id: DateInterval { span }
     }
 
@@ -32,13 +34,15 @@ struct WorkspaceCalendar: View {
         let user: Int?
         let server: URL?
         let refresh: Int
+        let account: UUID
     }
 
     var body: some View {
+        let account = store.accountGeneration
         let zoom = min(max(0, zoomLevel), zoomHeights.count - 1)
         let day = CalendarDay(containing: selectedDate, minuteStep: [15, 5, 1, 1][zoom])
         let cached = store.hasCachedHistory(on: selectedDate)
-        let history = pastDay.flatMap { $0.day == day.span.start ? $0 : nil }
+        let history = pastDayAccount == account ? pastDay.flatMap { $0.day == day.span.start ? $0 : nil } : nil
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 9) {
                 Button { stepDate(-1) } label: { Image(systemName: "chevron.left") }
@@ -76,14 +80,16 @@ struct WorkspaceCalendar: View {
                 CalendarDayGrid(day: day, entries: cached ? store.entries(on: selectedDate) : history?.entries ?? [],
                                 projects: store.projects, accent: accent, hourHeight: zoomHeights[zoom],
                                 splitting: splitting, split: { entry, minute in
+                                    guard account == store.accountGeneration, store.owns(entry) else { return }
                                     splitMinute = minute
-                                    splitEntry = entry
+                                    splitEntry = ScopedTimeEntry(entry: entry, account: account)
                                     splitting = false
                                 },
-                                create: { newSelection = Selection(span: $0) },
-                                adjust: adjust,
-                                stop: commands.stopTimer,
+                                create: { newSelection = Selection(span: $0, account: account) },
+                                adjust: { adjust($0, to: $1, account: account) },
+                                stop: { if account == store.accountGeneration { commands.stopTimer($0) } },
                                 edit: { entry in
+                                    guard account == store.accountGeneration else { return }
                                     if store.entries.contains(where: { $0.id == entry.id }) { commands.openManualEntry(entry) }
                                     else { commands.openWebApp() }
                                 },
@@ -105,24 +111,30 @@ struct WorkspaceCalendar: View {
             }
         }
         .onChange(of: day.span.start) { editError = nil }
-        .task(id: LoadKey(day: day.span.start, user: store.user?.id, server: store.baseURL, refresh: refreshCount)) {
+        .onChange(of: account) {
+            splitEntry = nil; newSelection = nil; splitting = false; editError = nil
+        }
+        .task(id: LoadKey(day: day.span.start, user: store.user?.id, server: store.baseURL, refresh: refreshCount, account: account)) {
             loadFailed = false
             pastDay = nil
             guard !cached else { return }
             do {
                 let loaded = try await store.fetchHistory(on: day.span.start)
-                if !Task.isCancelled { pastDay = loaded }
+                if !Task.isCancelled, account == store.accountGeneration {
+                    pastDay = loaded
+                    pastDayAccount = account
+                }
             } catch {
                 if !Task.isCancelled { loadFailed = true }
             }
         }
-        .sheet(item: $splitEntry) { entry in
-            SplitEntrySheet(store: store, entry: entry, selected: splitMinute) {
+        .sheet(item: $splitEntry) { selection in
+            SplitEntrySheet(store: store, selection: selection, selected: splitMinute) {
                 if !store.hasCachedHistory(on: selectedDate) { refreshCount += 1 }
             }
         }
         .sheet(item: $newSelection) { selection in
-            CalendarEntrySheet(store: store, span: selection.span, accent: accent) {
+            CalendarEntrySheet(store: store, span: selection.span, account: selection.account, accent: accent) {
                 if !store.hasCachedHistory(on: selection.span.start) { refreshCount += 1 }
             }
         }
@@ -134,16 +146,18 @@ struct WorkspaceCalendar: View {
         }
     }
 
-    private func adjust(_ entry: TTTimeEntry, to span: DateInterval) {
+    private func adjust(_ entry: TTTimeEntry, to span: DateInterval, account: UUID) {
         let patch = EntryPatch(start: entry.start != span.start ? span.start : nil,
                                stop: entry.stop != span.end ? span.end : nil)
-        guard !patch.isEmpty, !saving else { return }
+        guard account == store.accountGeneration, !patch.isEmpty, !saving else { return }
         editError = nil
         saving = true
         Task {
-            editError = await store.updateChecked(entry.id, patch: patch, observed: entry)
-            if !store.hasCachedHistory(on: selectedDate) { refreshCount += 1 }
+            let result = await store.updateChecked(entry.id, patch: patch, account: account, observed: entry)
             saving = false
+            guard account == store.accountGeneration else { return }
+            editError = result
+            if !store.hasCachedHistory(on: selectedDate) { refreshCount += 1 }
         }
     }
 }
@@ -393,17 +407,19 @@ private struct CalendarDayGrid: View {
 
 struct SplitEntrySheet: View {
     @ObservedObject var store: TrackerStore
-    let entry: TTTimeEntry
+    let selection: ScopedTimeEntry
+    private var entry: TTTimeEntry { selection.entry }
     let onSave: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var minute: Date
     @State private var saving = false
     @State private var error: String?
 
-    init(store: TrackerStore, entry: TTTimeEntry, selected: Date? = nil, onSave: @escaping () -> Void = {}) {
+    init(store: TrackerStore, selection: ScopedTimeEntry, selected: Date? = nil, onSave: @escaping () -> Void = {}) {
         self.store = store
-        self.entry = entry
+        self.selection = selection
         self.onSave = onSave
+        let entry = selection.entry
         let end = entry.stop ?? Date()
         let midpoint = entry.start.addingTimeInterval(end.timeIntervalSince(entry.start) / 2)
         let rounded = Calendar.current.dateInterval(of: .minute, for: midpoint)!.start
@@ -423,7 +439,7 @@ struct SplitEntrySheet: View {
                 Button("Split") {
                     saving = true
                     Task {
-                        error = await store.splitChecked(entry, at: minute)
+                        error = await store.splitChecked(selection, at: minute)
                         saving = false
                         if error == nil { onSave(); dismiss() }
                     }
@@ -439,6 +455,7 @@ private struct CalendarEntrySheet: View {
     @ObservedObject var store: TrackerStore
     @Environment(\.dismiss) private var dismiss
     let span: DateInterval
+    let account: UUID
     let accent: Color
     let onSave: () -> Void
     @State private var draft = DraftEntry()
@@ -475,13 +492,13 @@ private struct CalendarEntrySheet: View {
     }
 
     private func save() async {
-        guard !saving else { return }
+        guard account == store.accountGeneration, !saving else { return }
         guard let workspace = store.workspaceId else { error = "Connect Time Tracker to add the entry."; return }
         saving = true
         error = await store.createChecked(NewEntry(workspaceId: workspace, description: draft.description,
                                                     projectId: draft.projectId, tagIds: draft.tagIds, billable: true,
                                                     start: span.start, stop: span.end))
         saving = false
-        if error == nil { onSave(); dismiss() }
+        if error == nil, account == store.accountGeneration { onSave(); dismiss() }
     }
 }

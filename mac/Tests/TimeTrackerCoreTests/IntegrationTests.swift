@@ -204,6 +204,45 @@ final class IntegrationTests: XCTestCase {
         let list = try await client.entries(from: Date().addingTimeInterval(-86400), to: Date().addingTimeInterval(86400))
         XCTAssertEqual(list.first { $0.id == id1 }?.duration, 600)
     }
+
+    func testScopedCreateRetriesAfterTheServerResponseIsLost() async throws {
+        let userId = try await client.session().user.id
+        let transport = DropFirstReplayAcknowledgement()
+        let scoped = APIClient(baseURL: base, token: client.token, transport: transport)
+        let queue = OfflineQueue()
+        let tempId = queue.allocateTempId()
+        let start = Date().addingTimeInterval(-120)
+        let description = "\(tag) receipt"
+        queue.enqueue(.create(tempId: tempId, entry: NewEntry(workspaceId: workspaceId, description: description, start: start)))
+        let executor = APIQueueExecutor(client: scoped, replayUserId: userId)
+
+        let first = await queue.replay(using: executor)
+        XCTAssertEqual(first, .offline(remaining: 1))
+        let stop = start.addingTimeInterval(60)
+        queue.enqueue(.stop(id: tempId, workspaceId: workspaceId, at: stop))
+        let second = await queue.replay(using: executor)
+        XCTAssertEqual(second, .synced(sent: 2))
+
+        let rows = try await client.entries(from: start.addingTimeInterval(-60), to: Date().addingTimeInterval(60))
+            .filter { $0.description == description }
+        created += rows.map(\.id)
+        XCTAssertEqual(rows.map(\.id), [queue.resolve(tempId)])
+        XCTAssertEqual(rows.first?.duration, 60)
+    }
+}
+
+private actor DropFirstReplayAcknowledgement: HTTPTransport {
+    private let upstream = URLSessionTransport()
+    private var dropped = false
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let response = try await upstream.send(request)
+        if !dropped, request.url?.path.hasSuffix("/offline-replay/v1") == true, response.1.statusCode == 200 {
+            dropped = true
+            throw APIError.network("The server response was lost")
+        }
+        return response
+    }
 }
 
 final class FlakyTransport: HTTPTransport, @unchecked Sendable {

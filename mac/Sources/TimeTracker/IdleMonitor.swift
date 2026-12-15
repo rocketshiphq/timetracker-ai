@@ -9,6 +9,7 @@ final class IdleMonitor {
     private let store: TrackerStore
     private let settings: AppSettings
     private var detector = IdleDetector()
+    private var detectorAccount: UUID?
     private var timer: Timer?
     private var presenting = false
     var onWake: (() -> Void)?
@@ -45,6 +46,10 @@ final class IdleMonitor {
     }
 
     private func configure() {
+        if detectorAccount != store.accountGeneration {
+            detector = IdleDetector()
+            detectorAccount = store.accountGeneration
+        }
         detector.thresholdSeconds = TimeInterval(max(1, settings.data.idleMinutes) * 60)
         detector.sleepBehavior = settings.data.sleepBehavior
         detector.enabled = settings.data.idleEnabled
@@ -70,15 +75,17 @@ final class IdleMonitor {
         guard let event, !presenting else { return }
         switch event {
         case .stopTimer(let at):
-            store.stopCurrent(at: at)
-            Notifier.shared.post(title: "Timer stopped", body: "Your timer was stopped when your Mac went to sleep.")
+            if store.stopCurrent(at: at) {
+                Notifier.shared.post(title: "Timer stopped", body: "Your timer was stopped when your Mac went to sleep.")
+            }
         case .returned(let period):
             guard let entry = store.current else { return }
+            let account = store.accountGeneration
             presenting = true
             defer { presenting = false }
             let action = IdleDialog.ask(period: period, entry: entry)
             // The entry may have been stopped elsewhere while the dialog was open.
-            guard let live = store.activeTimer(id: entry.id) else { return }
+            guard account == store.accountGeneration, let live = store.activeTimer(id: entry.id) else { return }
             store.apply(plan: IdleResolver.plan(action: action, entry: live, period: period, now: Date()))
         }
     }

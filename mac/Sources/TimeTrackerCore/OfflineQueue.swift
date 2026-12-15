@@ -15,6 +15,12 @@ public enum QueuedOperation: Codable, Equatable, Sendable {
         case .stop(let id, _, _), .update(let id, _, _), .delete(let id, _): return id
         }
     }
+    public var workspaceId: Int {
+        switch self {
+        case .create(_, let entry): return entry.workspaceId
+        case .stop(_, let workspace, _), .update(_, let workspace, _), .delete(_, let workspace): return workspace
+        }
+    }
     public var summary: String {
         switch self {
         case .create(_, let e): return e.stop == nil ? "start \(e.description)" : "create \(e.description)"
@@ -31,6 +37,7 @@ public struct QueueItem: Codable, Equatable, Identifiable, Sendable {
     public var createdAt: Date
     public var attempts: Int
     public var lastError: String?
+    public var createSubmitted: Bool?
     public init(id: UUID = UUID(), op: QueuedOperation, createdAt: Date = Date(), attempts: Int = 0, lastError: String? = nil) {
         self.id = id; self.op = op; self.createdAt = createdAt; self.attempts = attempts; self.lastError = lastError
     }
@@ -38,16 +45,32 @@ public struct QueueItem: Codable, Equatable, Identifiable, Sendable {
 
 /// What replay needs from the network layer (implemented by `APIClient` via `APIQueueExecutor`).
 public protocol QueueExecutor: Sendable {
+    var usesCreateReceipts: Bool { get }
     func create(_ entry: NewEntry) async throws -> TTTimeEntry
+    func create(_ entry: NewEntry, operation: UUID) async throws -> TTTimeEntry
     func stop(workspaceId: Int, id: Int, at: Date) async throws -> TTTimeEntry
     func update(workspaceId: Int, id: Int, patch: EntryPatch) async throws -> TTTimeEntry
     func delete(workspaceId: Int, id: Int) async throws
 }
 
+public extension QueueExecutor {
+    var usesCreateReceipts: Bool { false }
+    func create(_ entry: NewEntry, operation: UUID) async throws -> TTTimeEntry { try await create(entry) }
+}
+
 public struct APIQueueExecutor: QueueExecutor {
     public let client: APIClient
-    public init(client: APIClient) { self.client = client }
+    private let replayUserId: Int?
+    public var usesCreateReceipts: Bool { replayUserId != nil }
+    public init(client: APIClient, replayUserId: Int? = nil) {
+        self.client = client
+        self.replayUserId = replayUserId
+    }
     public func create(_ entry: NewEntry) async throws -> TTTimeEntry { try await client.createEntry(entry) }
+    public func create(_ entry: NewEntry, operation: UUID) async throws -> TTTimeEntry {
+        guard let replayUserId else { return try await create(entry) }
+        return try await client.replayCreate(entry, operation: operation, userId: replayUserId)
+    }
     public func stop(workspaceId: Int, id: Int, at: Date) async throws -> TTTimeEntry { try await client.stopEntry(workspaceId: workspaceId, id: id, at: at) }
     public func update(workspaceId: Int, id: Int, patch: EntryPatch) async throws -> TTTimeEntry { try await client.updateEntry(workspaceId: workspaceId, id: id, patch: patch) }
     public func delete(workspaceId: Int, id: Int) async throws { try await client.deleteEntry(workspaceId: workspaceId, id: id) }
@@ -73,6 +96,7 @@ public final class OfflineQueue: @unchecked Sendable {
     private var nextTempId = -1
     /// Item currently being sent by `replay`; never merged into by `enqueue`.
     private var inFlight: UUID?
+    public private(set) var unreadable = false
     public let fileURL: URL?
 
     public init(fileURL: URL? = nil) {
@@ -98,12 +122,55 @@ public final class OfflineQueue: @unchecked Sendable {
         return idMap[id] ?? id
     }
 
+    /// Rebuilds the visible offline state if the app quit before refreshing its cache.
+    public func projectedEntries(over cached: [TTTimeEntry], userId: Int?) -> [TTTimeEntry] {
+        lock.lock(); defer { lock.unlock() }
+        var result: [Int: TTTimeEntry] = [:]
+        for var entry in cached where !entry.isDeleted {
+            let id = idMap[entry.id] ?? entry.id
+            guard id > 0 else { continue }
+            if entry.id == id || result[id] == nil {
+                entry.id = id
+                result[id] = entry
+            }
+        }
+        for item in items {
+            let op = remap(item.op)
+            switch op {
+            case .create(let temp, let entry):
+                let id = idMap[temp] ?? temp
+                if result[id] == nil {
+                    result[id] = TTTimeEntry(id: id, workspaceId: entry.workspaceId, projectId: entry.projectId,
+                                             taskId: entry.taskId, billable: entry.billable, start: entry.start,
+                                             stop: entry.stop, description: entry.description, tagIds: entry.tagIds,
+                                             tags: entry.tags, userId: userId)
+                }
+            case .stop(let id, let workspace, let at):
+                if let entry = result[id], entry.workspaceId == workspace, entry.isRunning {
+                    result[id] = EntryPatch(stop: max(at, entry.start)).apply(to: entry)
+                }
+            case .update(let id, let workspace, let patch):
+                if let entry = result[id], entry.workspaceId == workspace { result[id] = patch.apply(to: entry) }
+            case .delete(let id, let workspace):
+                if result[id]?.workspaceId == workspace { result[id] = nil }
+            }
+        }
+        return result.values.sorted { $0.start > $1.start }
+    }
+
     /// Append an operation, coalescing where that is lossless:
     ///  - delete of a still-unsent temp entry removes its create/updates/stop entirely;
     ///  - consecutive updates (or an update after create) of the same unsent entry merge.
-    public func enqueue(_ op: QueuedOperation, now: Date = Date()) {
+    @discardableResult
+    public func enqueue(_ op: QueuedOperation, now: Date = Date()) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        defer { save() }
+        let previous = items
+        append(op, now: now)
+        guard save() else { items = previous; return false }
+        return true
+    }
+
+    private func append(_ op: QueuedOperation, now: Date) {
         switch op {
         case .delete(let id, _) where id < 0 && idMap[id] == nil:
             if unsentCreateIndex(id) != nil {
@@ -140,22 +207,31 @@ public final class OfflineQueue: @unchecked Sendable {
             }
         default: break
         }
-        items.append(QueueItem(op: op, createdAt: now))
+        var item = QueueItem(op: op, createdAt: now)
+        if case .create = op { item.createSubmitted = false }
+        items.append(item)
     }
 
     private func unsentCreateIndex(_ id: Int) -> Int? {
         items.firstIndex { item in
-            guard item.id != inFlight, case .create(let tempId, _) = item.op else { return false }
+            guard item.id != inFlight, item.createSubmitted != true,
+                  case .create(let tempId, _) = item.op else { return false }
             return tempId == id
         }
     }
 
     /// Discard the first (blocking) item, e.g. after a permanent failure the user chose to drop.
-    public func dropFirst() {
+    @discardableResult
+    public func dropFirst(expectedId: UUID? = nil, discardDependent: Bool = false) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        if !items.isEmpty { items.removeFirst() }
-        inFlight = nil
-        save()
+        guard inFlight == nil, !items.isEmpty, expectedId == nil || items[0].id == expectedId else { return false }
+        let previous = items
+        let first = items.removeFirst()
+        if discardDependent, case .create(let temp, _) = first.op, idMap[temp] == nil {
+            items.removeAll { $0.op.targetId == temp }
+        }
+        guard save() else { items = previous; return false }
+        return true
     }
 
     public func clear() {
@@ -174,19 +250,28 @@ public final class OfflineQueue: @unchecked Sendable {
 
     /// Replays pending items in order. Stops at the first failure. Calls `onCreated(tempId, entry)` when a
     /// temp id is resolved so the caller can swap it in local state.
-    public func replay(using executor: QueueExecutor, onCreated: (@Sendable (Int, TTTimeEntry) -> Void)? = nil) async -> ReplayOutcome {
+    public func replay(using executor: QueueExecutor, workspaces: Set<Int>? = nil,
+                       onCreated: (@Sendable (Int, TTTimeEntry) -> Void)? = nil) async -> ReplayOutcome {
         var sent = 0
         if isEmpty { return .empty }
         while true {
-            guard let op = firstRemapped() else { setInFlight(nil); return .synced(sent: sent) }
+            guard let item = first() else { return .synced(sent: sent) }
+            let op = item.op
+            var acknowledgement: (temp: Int, entry: TTTimeEntry)?
             do {
+                if let workspaces, !workspaces.contains(op.workspaceId) {
+                    throw APIError.http(status: 403, message: "A saved time change belongs to a workspace you can no longer access.")
+                }
                 switch op {
                 case .create(let temp, let entry):
                     // A prior replay may have saved the server ID just before the app quit.
                     if resolve(temp) == temp {
-                        let created = try await executor.create(entry)
-                        recordCreated(temp: temp, id: created.id)
-                        onCreated?(temp, created)
+                        if executor.usesCreateReceipts && !markCreateSubmitted(item.id) {
+                            setInFlight(nil)
+                            return .failed(message: "Could not save offline sync progress on this Mac.", remaining: count)
+                        }
+                        let created = try await executor.create(entry, operation: item.id)
+                        acknowledgement = (temp, created)
                     }
                 case .stop(let id, let ws, let at):
                     if id < 0 { throw APIError.http(status: 400, message: "Unresolved temporary id") }
@@ -207,22 +292,46 @@ public final class OfflineQueue: @unchecked Sendable {
             } catch {
                 return noteFailure(.network(error.localizedDescription), sent: sent)
             }
-            dropFirst()
+            guard complete(item.id, acknowledgement: acknowledgement) else {
+                return .failed(message: "Could not save offline sync progress on this Mac.", remaining: count)
+            }
+            if let acknowledgement { onCreated?(acknowledgement.temp, acknowledgement.entry) }
             sent += 1
         }
     }
 
-    private func firstRemapped() -> QueuedOperation? {
+    private func first() -> QueueItem? {
         lock.lock(); defer { lock.unlock() }
-        inFlight = items.first?.id
-        return items.first.map { remap($0.op) }
+        guard var item = items.first else { return nil }
+        inFlight = item.id
+        item.op = remap(item.op)
+        return item
     }
 
     private func setInFlight(_ id: UUID?) { lock.lock(); inFlight = id; lock.unlock() }
 
-    private func recordCreated(temp: Int, id: Int) {
+    private func markCreateSubmitted(_ id: UUID) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        idMap[temp] = id; save()
+        guard items.first?.id == id else { return false }
+        let previous = items[0].createSubmitted
+        if previous == true { return true }
+        items[0].createSubmitted = true
+        guard save() else { items[0].createSubmitted = previous; return false }
+        return true
+    }
+
+    private func complete(_ id: UUID, acknowledgement: (temp: Int, entry: TTTimeEntry)?) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        defer { inFlight = nil }
+        guard items.first?.id == id else { return false }
+        let first = items.removeFirst()
+        if let acknowledgement { idMap[acknowledgement.temp] = acknowledgement.entry.id }
+        guard save() else {
+            items.insert(first, at: 0)
+            if let acknowledgement { idMap.removeValue(forKey: acknowledgement.temp) }
+            return false
+        }
+        return true
     }
 
     private func noteFailure(_ e: APIError, sent: Int) -> ReplayOutcome {
@@ -236,21 +345,27 @@ public final class OfflineQueue: @unchecked Sendable {
 
     // MARK: persistence
 
-    private func save() {
-        guard let fileURL else { return }
+    @discardableResult
+    private func save() -> Bool {
+        guard !unreadable else { return false }
+        guard let fileURL else { return true }
         let p = Persisted(items: items, idMap: idMap, nextTempId: nextTempId)
         do {
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             let enc = JSONEncoder(); enc.dateEncodingStrategy = .secondsSince1970
             try enc.encode(p).write(to: fileURL, options: .atomic)
-        } catch { /* best effort */ }
+            return true
+        } catch { return false }
     }
 
     private func load() {
-        guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return }
+        guard let fileURL else { return }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .secondsSince1970
-        if let p = try? dec.decode(Persisted.self, from: data) {
+        do {
+            let p = try dec.decode(Persisted.self, from: Data(contentsOf: fileURL))
             items = p.items; idMap = p.idMap; nextTempId = min(p.nextTempId, -1)
-        }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return
+        } catch { unreadable = true }
     }
 }

@@ -8,7 +8,7 @@ let viewDay = 0;            // 0 = today, -1 = yesterday ...
 let draft = { description: '', project_id: null, tag_ids: [] };
 let formMode = null;        // null | {mode:'new'} | {mode:'edit', id}
 let nextSuggestionList = 0;
-let busy = false;
+let startingGeneration = null;
 let parallelDraft = false;
 let calendarOpen = false, splitMode = false, zoomIndex = 2;
 const hourSizes = [60, 120, 240, 480, 960, 1440];
@@ -25,7 +25,11 @@ const el = (tag, attrs = {}, ...kids) => {
   return e;
 };
 
-const run = async (fn) => { try { return await fn(); } catch (e) { toast(e.message || String(e)); return undefined; } };
+const run = async (fn) => {
+  const generation = S?.accountGeneration;
+  try { return await fn(); }
+  catch (e) { if (generation === S?.accountGeneration) toast(e.message || String(e)); }
+};
 let toastTimer;
 function toast(msg) {
   const b = $('banners');
@@ -78,6 +82,7 @@ function dayLabel() {
 
 // ---------- header / banners
 function renderHeader() {
+  const { accountGeneration, blockedOperationId } = S;
   const pill = $('syncPill');
   let cls = 'ok', text = 'Synced';
   if (!S.connected) { cls = ''; text = 'Not connected'; }
@@ -96,7 +101,15 @@ function renderHeader() {
   } else if (S.syncError) {
     b.append(el('div', { class: 'banner bad persist' }, el('span', {}, S.syncError),
       el('span', { class: 'row' }, el('button', { class: 'btn small', onclick: () => run(() => tt.retryQueue()) }, 'Retry'),
-        S.queueCount ? el('button', { class: 'btn small', onclick: () => confirm('Discard the change that cannot be sent?') && run(() => tt.discardBlocked()) }, 'Discard') : null)));
+        blockedOperationId ? el('button', { class: 'btn small', onclick: () => confirm('Discard the change that cannot be sent?') &&
+          run(() => tt.discardBlocked(accountGeneration, blockedOperationId)) }, 'Discard') : null)));
+  }
+  if (S.connected && S.queueNotice) {
+    b.append(el('div', { class: 'banner warn persist' }, S.queueNotice));
+  }
+  if (S.connected && S.legacyQueue) {
+    b.append(el('div', { class: 'banner warn persist' },
+      'Earlier unsynced changes are saved on this device. Time Tracker could not verify which account owns them.'));
   }
   if (S.update && S.update.status === 'ready' && !S.update.deferred) {
     const timerRunning = !C.canRestartUpdate(S.entries);
@@ -109,6 +122,7 @@ function renderHeader() {
 
 // ---------- timer card
 function bindTimerControls() {
+  const { accountGeneration } = S;
   const cur = running();
   const src = draft;
   if (document.activeElement !== $('desc')) $('desc').value = src.description || '';
@@ -145,11 +159,11 @@ function bindTimerControls() {
       row = el('form', { class: 'row timer-active-row', 'data-id': entry.id, onsubmit: async (ev) => {
         ev.preventDefault();
         save.disabled = true;
-        try { await tt.updateEntry(entry.id, { description: input.value }); }
-        catch (err) { toast(err.message); save.disabled = false; }
+        try { await tt.updateEntry(accountGeneration, entry.id, { description: input.value }); }
+        catch (err) { if (accountGeneration === S.accountGeneration) toast(err.message); save.disabled = false; }
       } }, description, save,
         el('span', { class: 'mono', 'data-run-dur': entry.id }, C.hms(C.entrySeconds(entry, Date.now()))),
-        el('button', { class: 'btn stop small', type: 'button', onclick: () => run(() => tt.stop(entry.id)) }, 'Stop'));
+        el('button', { class: 'btn stop small', type: 'button', onclick: () => run(() => tt.stop(accountGeneration, entry.id)) }, 'Stop'));
       active.append(row);
     }
     const [input, save] = row.elements;
@@ -225,12 +239,14 @@ function descriptionAutocomplete(input, { excludeId, onPick } = {}) {
     const query = input.value;
     if (!S?.connected || !query.trim() || event.isComposing) return;
     const version = queryVersion;
+    const { accountGeneration } = S;
     const local = S.entries.filter((entry) => entry.workspace_id === S.workspaceId && entry.id !== excludeId && !entry.server_deleted_at);
     show(C.suggestDescriptions(local, query, 6));
     if (!S.online || items.length === 6) return;
     try {
-      const results = await tt.suggestEntryDescriptions(query, excludeId);
-      if (version === queryVersion && selected < 0 && document.activeElement === input && input.value === query) show(results);
+      const results = await tt.suggestEntryDescriptions(accountGeneration, query, excludeId);
+      if (S.accountGeneration === accountGeneration && version === queryVersion && selected < 0 &&
+          document.activeElement === input && input.value === query) show(results);
     } catch { /* Local history is still available. */ }
   });
   input.addEventListener('blur', hide);
@@ -259,15 +275,19 @@ function descriptionAutocomplete(input, { excludeId, onPick } = {}) {
 }
 
 async function startStop() {
-  if (busy) return;
-  busy = true;
+  const { accountGeneration } = S;
+  if (startingGeneration === accountGeneration) return;
+  startingGeneration = accountGeneration;
   try {
     if (running() && !parallelDraft) return;
-    await tt.start({ ...draft, description: $('desc').value });
+    await tt.start(accountGeneration, { ...draft, description: $('desc').value });
+    if (accountGeneration !== S.accountGeneration) return;
     draft = { description: '', project_id: draft.project_id, tag_ids: draft.tag_ids };
     $('desc').value = '';
     parallelDraft = false; bindTimerControls();
-  } catch (e) { toast(e.message); } finally { busy = false; }
+  } catch (e) {
+    if (accountGeneration === S.accountGeneration) toast(e.message);
+  } finally { if (startingGeneration === accountGeneration) startingGeneration = null; }
 }
 
 // ---------- list
@@ -286,6 +306,7 @@ function renderTotals() {
 }
 
 function renderList(scrollToEntries = false) {
+  const { accountGeneration } = S;
   const dayMs = Date.now() + viewDay * 86400000;
   const list = C.entriesForDay(S.entries, dayMs, S.zone);
   const box = $('list');
@@ -306,10 +327,10 @@ function renderList(scrollToEntries = false) {
         el('span', { class: 'mono' }, `${clock(e.start)} – ${isRun ? 'now' : clock(e.stop)}`),
         e.id < 0 ? el('span', { class: 'tag' }, 'queued') : null),
       el('div', { class: 'acts' },
-        !isRun ? el('button', { class: 'btn small', title: 'Continue (start a new timer with these details)', onclick: () => run(() => tt.continueEntry(e.id)) }, '▶ Continue') : el('button', { class: 'btn stop small', onclick: () => run(() => tt.stop(e.id)) }, 'Stop'),
+        !isRun ? el('button', { class: 'btn small', title: 'Continue (start a new timer with these details)', onclick: () => run(() => tt.continueEntry(accountGeneration, e.id)) }, '▶ Continue') : el('button', { class: 'btn stop small', onclick: () => run(() => tt.stop(accountGeneration, e.id)) }, 'Stop'),
         el('button', { class: 'btn small', onclick: () => openSplit(e) }, 'Split'),
         el('button', { class: 'btn small', onclick: () => openForm({ mode: 'edit', id: e.id }) }, 'Edit'),
-        el('button', { class: 'btn small', onclick: () => confirm('Delete this entry?') && run(() => tt.deleteEntry(e.id)) }, 'Delete')));
+        el('button', { class: 'btn small', onclick: () => confirm('Delete this entry?') && run(() => tt.deleteEntry(accountGeneration, e.id)) }, 'Delete')));
   }));
 }
 
@@ -352,6 +373,7 @@ function renderCalendar(scrollToEntries = false) {
 $('timeline').addEventListener('pointerdown', (down) => {
   if (splitMode || down.button !== 0 || down.target.closest('button')) return;
   const timeline = $('timeline');
+  const { accountGeneration } = S;
   const [dayStart, dayEnd] = C.dayRange(Date.now() + viewDay * 86400000, S.zone);
   const hour = hourSizes[zoomIndex];
   const minuteAt = (ev) => Math.min(dayEnd, Math.max(dayStart, dayStart +
@@ -371,7 +393,7 @@ $('timeline').addEventListener('pointerdown', (down) => {
     timeline.removeEventListener('pointerup', finish);
     timeline.removeEventListener('lostpointercapture', finish);
     ghost.remove();
-    if (ev.type !== 'pointerup') return;
+    if (ev.type !== 'pointerup' || S.accountGeneration !== accountGeneration) return;
     const endpoint = minuteAt(ev);
     const start = Math.min(anchor, endpoint, dayEnd - 60000);
     const stop = Math.max(anchor, endpoint, start + 60000);
@@ -385,6 +407,7 @@ $('timeline').addEventListener('pointerdown', (down) => {
 });
 
 function openSplit(entry, selected) {
+  const { accountGeneration } = S;
   const bounds = C.splitBounds(entry, Date.now());
   if (!bounds) { toast('There is no whole minute inside this entry.'); return; }
   const initial = Math.min(bounds.last, Math.max(bounds.first, Math.round((selected ?? (bounds.first + bounds.last) / 2) / 60000) * 60000));
@@ -402,10 +425,11 @@ function openSplit(entry, selected) {
     submit.disabled = true;
     try {
       const at = date.value === local.date && time.value === local.time ? initial : toMs(date.value, time.value);
-      await tt.splitEntry(entry.id, new Date(at).toISOString());
+      await tt.splitEntry(accountGeneration, entry.id, new Date(at).toISOString());
+      if (S.accountGeneration !== accountGeneration) return;
       splitMode = false; $('splitTool').setAttribute('aria-pressed', 'false');
       closeForm();
-    } catch (err) { toast(err.message); } finally { submit.disabled = false; }
+    } catch (err) { if (S.accountGeneration === accountGeneration) toast(err.message); } finally { submit.disabled = false; }
   } }, el('h1', {}, 'Split entry'), el('p', {}, entry.description || 'Untitled'),
     el('div', { class: 'grid2' }, el('label', {}, 'Date', date), el('label', {}, 'Split at', time)),
     el('div', { class: 'row' }, submit, el('button', { class: 'btn', type: 'button', onclick: closeForm }, 'Cancel')));
@@ -418,7 +442,8 @@ function closeForm() { formMode = null; renderForm(); }
 
 function renderForm() {
   const w = $('formWrap');
-  if (!formMode) { w.hidden = true; w.replaceChildren(); return; }
+  if (!formMode) { w.hidden = true; w.onkeydown = null; w.replaceChildren(); return; }
+  const { accountGeneration } = S;
   w.hidden = false;
   const editing = formMode.mode === 'edit';
   const e = editing ? S.entries.find((x) => x.id === formMode.id) : null;
@@ -467,14 +492,15 @@ function renderForm() {
           patch.stop = new Date(t).toISOString();
         }
         if (f.date.value !== sp.date || f.start.value !== sp.time) patch.start = new Date(s).toISOString();
-        await tt.updateEntry(e.id, patch);
+        await tt.updateEntry(accountGeneration, e.id, patch);
       } else {
         const t = formEnd();
         if (t <= s) throw new Error('The end time must be after the start time.');
-        await tt.createEntry({ ...patch, start: new Date(s).toISOString(), stop: new Date(t).toISOString() });
+        await tt.createEntry(accountGeneration, { ...patch, start: new Date(s).toISOString(), stop: new Date(t).toISOString() });
+        if (S.accountGeneration !== accountGeneration) return;
         viewDay = Math.max(-13, Math.min(0, Math.round((C.dayRange(s, S.zone)[0] - C.dayRange(Date.now(), S.zone)[0]) / 86400000)));
       }
-      closeForm(); render();
+      if (S.accountGeneration === accountGeneration) { closeForm(); render(); }
     } catch (ex) { err.textContent = ex.message; err.hidden = false; }
   };
   w.replaceChildren(
@@ -506,11 +532,12 @@ const acceleratorFromEvent = (ev) => {
 };
 
 function renderSettings() {
+  const { accountGeneration } = S;
   const v = $('viewSettings');
   const prefs = S.prefs || {};
   const set = S.settings;
   const pref = (k, fallback) => (prefs[k] === undefined || prefs[k] === null ? fallback : prefs[k]);
-  const savePref = (k, val) => run(() => tt.setPrefs({ [k]: val }));
+  const savePref = (k, val) => run(() => tt.setPrefs(accountGeneration, { [k]: val }));
   const check = (label, val, onch) => el('label', { class: 'inline' }, el('input', { type: 'checkbox', checked: !!val, onchange: (e) => onch(e.target.checked) }), label);
   const num = (label, val, min, max, onch) => el('label', {}, label, el('input', { type: 'number', min, max, value: val, onchange: (e) => { const n = Number(e.target.value); if (n >= min && n <= max) onch(n); } }));
   const shortcutInput = (name, label) => {
@@ -620,9 +647,11 @@ function navigate(next) {
 $('startStop').addEventListener('click', startStop);
 $('newTagForm').addEventListener('submit', (event) => {
   event.preventDefault();
+  const { accountGeneration } = S;
   const field = $('newTagName');
   run(async () => {
-    const tag = await tt.createTag(field.value.trim());
+    const tag = await tt.createTag(accountGeneration, field.value.trim());
+    if (S.accountGeneration !== accountGeneration) return;
     S.tags = [...S.tags.filter((entry) => entry.id !== tag.id), tag];
     field.value = '';
     field.blur();
@@ -703,9 +732,31 @@ $('loginForm').addEventListener('submit', async (e) => {
   finally { $('loginBtn').disabled = false; $('loginBtn').textContent = 'Connect'; }
 });
 
-tt.onState((s) => { S = s; render(); });
+function applyState(state) {
+  if (S && state.accountGeneration < S.accountGeneration) return;
+  if (S && state.accountGeneration !== S.accountGeneration) {
+    draft = { description: '', project_id: null, tag_ids: [] };
+    parallelDraft = false;
+    splitMode = false;
+    viewDay = 0;
+    document.activeElement?.blur();
+    $('desc').value = '';
+    $('tagPick').open = false;
+    $('newTagName').value = '';
+    $('splitTool').setAttribute('aria-pressed', 'false');
+    $('activeTimers').replaceChildren();
+    $('viewSettings').replaceChildren();
+    clearTimeout(toastTimer);
+    $('toast')?.remove();
+    closeForm();
+  }
+  S = state;
+  render();
+}
+
+tt.onState(applyState);
 tt.onPomodoro((p) => { if (S) { S.pomodoro = p; renderPomodoro(); } });
 tt.onNav((v) => { if (v === 'main' || v === 'settings') navigate(v); });
 setInterval(tickClock, 1000);
 setInterval(() => { if (S?.connected && calendarOpen && view === 'main' && running() && !$('timeline').contains(document.activeElement)) renderCalendar(); }, 60000);
-tt.state().then((s) => { S = s; render(); });
+tt.state().then(applyState);

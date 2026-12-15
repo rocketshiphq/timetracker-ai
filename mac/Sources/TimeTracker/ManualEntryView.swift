@@ -5,12 +5,18 @@ import TimeTrackerCore
 struct ManualEntryView: View {
     @ObservedObject var store: TrackerStore
     @ObservedObject var model: ManualEntryModel
+    @State private var displayedAccount: UUID?
 
     var body: some View {
         HSplitView {
             form.frame(minWidth: 330, idealWidth: 340)
             list.frame(minWidth: 320)
         }.frame(minWidth: 700, minHeight: 440)
+            .onAppear { displayedAccount = store.accountGeneration }
+            .onChange(of: store.accountGeneration) { _, account in
+                model.reset()
+                displayedAccount = account
+            }
     }
 
     // MARK: form
@@ -54,7 +60,10 @@ struct ManualEntryView: View {
                 HStack {
                     if model.editingId != nil { Button("Cancel") { model.reset() } }
                     Spacer()
-                    Button(model.editingId == nil ? "Add entry" : "Save changes") { Task { await model.save(store: store) } }
+                    Button(model.editingId == nil ? "Add entry" : "Save changes") {
+                        guard let account = displayedAccount else { return }
+                        Task { await model.save(store: store, account: account) }
+                    }
                         .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                 }
             } header: {
@@ -90,7 +99,7 @@ struct ManualEntryView: View {
                                 }
                                 Spacer()
                                 Text(DurationFormat.hms(e.elapsed())).font(TrackerTypography.mono())
-                                Button { model.load(e) } label: { Image(systemName: "pencil") }.buttonStyle(.borderless).help("Edit")
+                                Button { model.load(e, store: store) } label: { Image(systemName: "pencil") }.buttonStyle(.borderless).help("Edit")
                                 Button(role: .destructive) { model.confirmDelete(e, store: store) } label: { Image(systemName: "trash") }.buttonStyle(.borderless).help("Delete")
                             }
                         }
@@ -111,6 +120,7 @@ struct ManualEntryView: View {
 @MainActor
 final class ManualEntryModel: ObservableObject {
     @Published var editingId: Int?
+    private var editingAccount: UUID?
     @Published var description = ""
     @Published var projectId: Int?
     @Published var tagIds: [Int] = []
@@ -126,13 +136,15 @@ final class ManualEntryModel: ObservableObject {
     init() { reset() }
 
     func reset() {
-        editingId = nil; description = ""; projectId = nil; tagIds = []
+        editingId = nil; editingAccount = nil; description = ""; projectId = nil; tagIds = []
         let now = Date()
         day = now; end = now; start = now.addingTimeInterval(-3600)
-        useDuration = false; durationText = ""; error = nil
+        useDuration = false; durationText = ""; error = nil; showProjects = false; showTags = false
     }
 
-    func load(_ e: TTTimeEntry) {
+    func load(_ e: TTTimeEntry, store: TrackerStore) {
+        guard store.owns(e) else { return }
+        editingAccount = store.accountGeneration
         editingId = e.id; description = e.description; projectId = e.projectId; tagIds = e.tagIds
         day = e.start; start = e.start; end = e.stop ?? Date(); useDuration = false; durationText = ""; error = nil
     }
@@ -169,7 +181,11 @@ final class ManualEntryModel: ObservableObject {
         } else { error = "No earlier entry found." }
     }
 
-    func save(store: TrackerStore) async {
+    func save(store: TrackerStore, account: UUID) async {
+        guard account == store.accountGeneration, editingId == nil || editingAccount == account else {
+            error = "The connected account changed. Reload your entries."
+            return
+        }
         guard let ws = store.workspaceId else { error = "Not connected."; return }
         guard let r = resolved else { error = "Enter a valid duration."; return }
         if r.end > Date().addingTimeInterval(60) { error = "The end time is in the future."; return }
@@ -177,21 +193,28 @@ final class ManualEntryModel: ObservableObject {
         let message: String?
         if let id = editingId {
             let running = store.entries.first { $0.id == id }?.isRunning ?? false
-            message = await store.updateChecked(id, patch: EntryPatch(description: description, projectId: projectId, clearProject: projectId == nil, tagIds: tagIds,
-                                                                      start: r.start, stop: running ? nil : r.end))
+            let patch = EntryPatch(description: description, projectId: projectId, clearProject: projectId == nil,
+                                   tagIds: tagIds, start: r.start, stop: running ? nil : r.end)
+            message = await store.updateChecked(id, patch: patch, account: account)
         } else {
             message = await store.createChecked(NewEntry(workspaceId: ws, description: description, projectId: projectId, tagIds: tagIds, billable: true, start: r.start, stop: r.end))
         }
+        guard account == store.accountGeneration else { return }
         if let message { error = message; return }   // keep the form open so the missing fields can be filled in
         reset()
     }
 
     func confirmDelete(_ e: TTTimeEntry, store: TrackerStore) {
+        guard store.owns(e) else { return }
+        let account = store.accountGeneration
         let a = NSAlert()
         a.messageText = "Delete this entry?"
         a.informativeText = "“\(e.description.isEmpty ? "(no description)" : e.description)” (\(DurationFormat.compact(e.elapsed()))) will be removed."
         a.addButton(withTitle: "Delete"); a.addButton(withTitle: "Cancel")
         a.alertStyle = .warning
-        if a.runModal() == .alertFirstButtonReturn { store.delete(e.id); if editingId == e.id { reset() } }
+        if a.runModal() == .alertFirstButtonReturn, account == store.accountGeneration {
+            store.delete(e.id)
+            if editingId == e.id { reset() }
+        }
     }
 }

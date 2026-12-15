@@ -75,6 +75,9 @@
 .rp-toggle { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 2px; margin-right: 2px; vertical-align: middle; border-radius: 4px; }
 .rp-toggle:hover { color: var(--text); background: var(--border); }
 .rp-proj { display: inline-flex; align-items: center; gap: 6px; }
+.rp-entry-pickers .field { min-width: 0; margin-top: 0; }
+.rp-entry-pickers .btn { width: 100%; justify-content: space-between; text-align: left; }
+.rp-entry-pickers .btn span { white-space: normal; overflow-wrap: anywhere; }
 .rp-desc { min-width: 160px; max-width: 360px; }
 .nowrap { white-space: nowrap; }
 .rp-weekly th.num, .rp-weekly td.num { min-width: 52px; }

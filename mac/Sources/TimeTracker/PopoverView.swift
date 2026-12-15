@@ -15,7 +15,10 @@ struct PopoverView: View {
     @State private var runningText = ""
     @State private var descriptionDirty = false
     @State private var editingTimerID: Int?
-    @State private var splitEntry: TTTimeEntry?
+    @State private var editorAccount: UUID?
+    @State private var splitEntry: ScopedTimeEntry?
+    @State private var discardOperation: UUID?
+    @State private var showDiscard = false
     @State private var showProjects = false
     @State private var showTags = false
     @FocusState private var descFocused: Bool
@@ -39,6 +42,11 @@ struct PopoverView: View {
         VStack(spacing: 0) {
             header
             Divider()
+            if store.hasLegacyOfflineChanges {
+                Text("Previous offline changes are saved for recovery. Ask your workspace admin for help restoring them.")
+                    .font(TrackerTypography.caption).foregroundStyle(.secondary)
+                    .padding(8)
+            }
             if !store.isConnected {
                 notConnected
             } else if workspace {
@@ -65,14 +73,25 @@ struct PopoverView: View {
         .frame(maxWidth: workspace ? .infinity : nil, maxHeight: workspace ? .infinity : nil,
                alignment: .topLeading)
         .background(workspace ? workspaceBackground : .clear)
-        .onAppear { syncRunningText() }
+        .onAppear {
+            if editorAccount == store.accountGeneration { syncRunningText() }
+            else { resetEditor() }
+        }
+        .onChange(of: store.accountGeneration) { resetEditor() }
         .onChange(of: store.current?.id) { _ in
+            guard editorAccount == store.accountGeneration else { return }
             if let editingTimerID, descFocused, store.activeTimer(id: editingTimerID)?.id == store.current?.id { return }
             commitRunning()
             syncRunningText()
         }
         .onChange(of: store.current?.description) { _ in if !descFocused { syncRunningText() } }
-        .sheet(item: $splitEntry) { SplitEntrySheet(store: store, entry: $0) }
+        .sheet(item: $splitEntry) { SplitEntrySheet(store: store, selection: $0) }
+        .alert("Discard pending time change?", isPresented: $showDiscard) {
+            Button("Discard", role: .destructive) { store.retrySync(discarding: discardOperation) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes the device’s pending change and any edits that depend on it. Check whether it was already recorded on the server first.")
+        }
     }
 
     // MARK: header / footer
@@ -118,6 +137,14 @@ struct PopoverView: View {
                 else if store.syncState == .offline { Text("Retry").font(TrackerTypography.caption).underline() }
             }
         }.buttonStyle(.plain).help(syncHelp)
+            .contextMenu {
+                if let operation = store.blockedOperation {
+                    Button("Discard blocked change…", role: .destructive) {
+                        discardOperation = operation
+                        showDiscard = true
+                    }
+                }
+            }
     }
 
     private var syncColor: Color {
@@ -131,7 +158,9 @@ struct PopoverView: View {
     }
     private var syncHelp: String {
         if case .failed(let m) = store.syncState { return m }
-        if store.syncState == .offline { return "Changes are saved on this Mac and will sync when the server is reachable." }
+        if store.syncState == .offline {
+            return store.pendingSyncMessage ?? "Changes are saved on this Mac and will sync when the server is reachable."
+        }
         return "Click to sync now"
     }
 
@@ -311,7 +340,7 @@ struct PopoverView: View {
     }
 
     private func start() {
-        store.startTimer(draft)
+        guard editorAccount == store.accountGeneration, store.startTimer(draft) != nil else { return }
         draft = DraftEntry()
         composingTimer = false
         syncRunningText()
@@ -319,7 +348,7 @@ struct PopoverView: View {
     }
 
     private func commitRunning() {
-        guard descriptionDirty, !composingTimer, let editingTimerID,
+        guard editorAccount == store.accountGeneration, descriptionDirty, !composingTimer, let editingTimerID,
               let r = store.activeTimer(id: editingTimerID) else { return }
         descriptionDirty = false
         guard runningText != r.description else { return }
@@ -330,6 +359,17 @@ struct PopoverView: View {
         descriptionDirty = false
         editingTimerID = store.current?.id
         runningText = store.current?.description ?? ""
+    }
+
+    private func resetEditor() {
+        editorAccount = store.accountGeneration
+        draft = DraftEntry()
+        composingTimer = false
+        splitEntry = nil
+        discardOperation = nil
+        showDiscard = false
+        syncRunningText()
+        descFocused = false
     }
 
     // MARK: pomodoro / favorites / today / calendar
@@ -481,7 +521,12 @@ struct PopoverView: View {
     }
 
     private func entryRow(_ e: TTTimeEntry, allowsEditing: Bool = true) -> some View {
-        HStack(spacing: 8) {
+        let account = store.accountGeneration
+        func selectSplit() {
+            guard account == store.accountGeneration, store.owns(e) else { return }
+            splitEntry = ScopedTimeEntry(entry: e, account: account)
+        }
+        return HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(e.description.isEmpty ? "(no description)" : e.description).lineLimit(1)
                     .foregroundStyle(e.description.isEmpty ? .secondary : .primary)
@@ -499,28 +544,28 @@ struct PopoverView: View {
             }
             if workspace, allowsEditing {
                 Menu {
-                    Button("Edit…") { commands.openManualEntry(e) }
-                    Button("Split at time…") { splitEntry = e }
-                    if !e.isRunning { Button("Continue") { store.startFrom(e) } }
+                    Button("Edit…") { if account == store.accountGeneration { commands.openManualEntry(e) } }
+                    Button("Split at time…", action: selectSplit)
+                    if !e.isRunning { Button("Continue") { if account == store.accountGeneration { store.startFrom(e) } } }
                 } label: { Image(systemName: "ellipsis").accessibilityLabel("Entry actions") }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             }
             if e.isRunning {
-                Button { commands.stopTimer(e.id) } label: { Image(systemName: "stop.circle.fill").font(.title3) }
+                Button { if account == store.accountGeneration { commands.stopTimer(e.id) } } label: { Image(systemName: "stop.circle.fill").font(.title3) }
                     .buttonStyle(.borderless).foregroundStyle(.red).accessibilityLabel("Stop timer").help("Stop timer")
             } else {
-                Button { store.startFrom(e) } label: { Image(systemName: "play.circle.fill").font(.title3) }
+                Button { if account == store.accountGeneration { store.startFrom(e) } } label: { Image(systemName: "play.circle.fill").font(.title3) }
                     .buttonStyle(.borderless).accessibilityLabel("Continue entry").help("Continue")
             }
         }
         .padding(.vertical, 3)
         .contextMenu {
-            Button("Split at time…") { splitEntry = e }
-            if allowsEditing { Button("Edit…") { commands.openManualEntry(e) } }
-            if !e.isRunning { Button("Continue") { store.startFrom(e) } }
+            Button("Split at time…", action: selectSplit)
+            if allowsEditing { Button("Edit…") { if account == store.accountGeneration { commands.openManualEntry(e) } } }
+            if !e.isRunning { Button("Continue") { if account == store.accountGeneration { store.startFrom(e) } } }
             if allowsEditing {
                 Divider()
-                Button("Delete", role: .destructive) { store.delete(e.id) }
+                Button("Delete", role: .destructive) { if account == store.accountGeneration { store.delete(e.id) } }
             }
         }
     }

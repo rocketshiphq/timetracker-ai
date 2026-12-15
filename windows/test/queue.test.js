@@ -108,6 +108,23 @@ test('relaunch skips a create whose server ID was already saved', async () => {
   assert.deepEqual(executor.calls, [['delete', 8], ['stop', 1000, '2026-10-22T10:00:00Z']]);
 });
 
+test('a confirmed create can rebuild its snapshot if storage failed before queue removal', async () => {
+  let disk;
+  const persistence = { load: () => structuredClone(disk), save: (snapshot) => { disk = structuredClone(snapshot); } };
+  const queue = new OfflineQueue(persistence);
+  const tempId = queue.allocateTempId();
+  queue.enqueue({ type: 'create', tempId, entry: E() });
+  const executor = fakeExec();
+  await assert.rejects(queue.replay(executor, null, { onApplied: () => { throw new Error('disk full'); } }), /disk full/);
+  assert.equal(queue.resolve(tempId), 1000);
+  assert.equal(queue.count, 1);
+  const relaunched = new OfflineQueue(persistence);
+  const restored = [];
+  await relaunched.replay(executor, null, { onApplied: (op, reply) => restored.push([op.tempId, reply.id]) });
+  assert.deepEqual(restored, [[tempId, 1000]]);
+  assert.equal(executor.calls.length, 1);
+});
+
 test('transient failure keeps items and reports offline; later replay succeeds', async () => {
   const q = new OfflineQueue();
   q.enqueue({ type: 'delete', id: 1, workspaceId: 7 });

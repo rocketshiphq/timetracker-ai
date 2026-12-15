@@ -5,6 +5,7 @@ const { PomodoroMachine, Phase, Effect } = require('../src/core/pomodoro');
 const { SSEParser } = require('../src/core/sse');
 const { parseConnectUrl, connectUrlFromArgv } = require('../src/core/connect');
 const { normalizeBase, basicAuth, ApiClient } = require('../src/core/api');
+const { OfflineQueue } = require('../src/core/queue');
 const E = require('../src/core/entries');
 
 const MIN = 60000;
@@ -85,6 +86,49 @@ test('ApiClient: sends _base on PUT, maps 403 to unauthorized, network errors to
   await assert.rejects(mk(ok('bad', 400)).session(), (e) => !e.isTransient && e.status === 400);
   await mk(ok({ id: 2 })).createEntry({ workspace_id: 7, description: 'd', start: '2026-10-22T09:00:00Z', stop: null });
   assert.equal(JSON.parse(seen.at(-1).init.body).duration, -1);
+});
+
+test('a create with a lost response retries the same scoped request after relaunch', async () => {
+  const requests = [];
+  const api = new ApiClient({ baseURL: 'https://tracker.example.com', token: 'test',
+    fetchImpl: async (target, options) => {
+      requests.push([target, options.body]);
+      if (requests.length === 1) throw new Error('response lost');
+      if (options.method === 'POST') return Response.json({ id: 64, workspace_id: 7, user_id: 22 });
+      return Response.json({ id: 64 });
+    } });
+  let disk;
+  const persistence = { load: () => structuredClone(disk), save: (snapshot) => { disk = structuredClone(snapshot); } };
+  const queue = new OfflineQueue(persistence);
+  const tempId = queue.allocateTempId();
+  queue.enqueue({ type: 'create', tempId, entry: { workspace_id: 7, start: '2026-10-22T09:00:00Z' } });
+  assert.equal((await queue.replay(api.executor(22))).status, 'offline');
+  const relaunched = new OfflineQueue(persistence);
+  relaunched.enqueue({ type: 'stop', id: tempId, workspaceId: 7, at: '2026-10-22T09:05:00Z' });
+  assert.equal((await relaunched.replay(api.executor(22))).status, 'synced');
+  assert.deepEqual(requests[0], requests[1]);
+  const route = new URL(requests[0][0]);
+  assert.equal(route.pathname, '/api/v9/workspaces/7/offline-replay/v1');
+  assert.equal(route.searchParams.get('operation'), 'create');
+  assert.equal(route.searchParams.get('expected_user_id'), '22');
+  assert.match(route.searchParams.get('offline_id'), /^tmp-[0-9a-f]{32}$/);
+  assert.equal(new URL(requests[2][0]).pathname, '/api/v9/workspaces/7/time_entries/64');
+});
+
+test('an older server does not cause a pending create to fall back to an unscoped request', async () => {
+  const requests = [];
+  const api = new ApiClient({ baseURL: 'https://tracker.example.com', token: 'test',
+    fetchImpl: async (target) => {
+      requests.push(new URL(target).pathname);
+      return Response.json({ detail: 'Not Found' }, { status: 404 });
+    } });
+  const queue = new OfflineQueue();
+  const tempId = queue.allocateTempId();
+  queue.enqueue({ type: 'create', tempId, entry: { workspace_id: 7, start: '2026-10-22T09:00:00Z' } });
+  const outcome = await queue.replay(api.executor(22));
+  assert.equal(outcome.unavailable, true);
+  assert.equal(queue.count, 1);
+  assert.deepEqual(requests, ['/api/v9/workspaces/7/offline-replay/v1']);
 });
 
 const z = 'Europe/Madrid';

@@ -1,6 +1,7 @@
 """Toggl Track API v9-compatible routes (the subset existing integrations use, plus full timer CRUD)."""
 from __future__ import annotations
 
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -290,6 +291,23 @@ def _ser(store, te):
 @router.post("/workspaces/{wid}/time_entries")
 async def create_entry(wid: int, request: Request, store: Store = Depends(store_dep), user: dict = Depends(user_dep)):
     return _ser(store, domain.create_time_entry(store, wid, user, await body_of(request)))
+
+
+@router.post("/workspaces/{wid}/offline-replay/v1")
+async def offline_replay_create(wid: int, request: Request, expected_user_id: str = "", operation: str = "",
+                                offline_id: str = "", store: Store = Depends(store_dep)):
+    user = current_user(request, store, allow_provisioning=False)
+    if not (re.fullmatch(r"[0-9]{1,20}", expected_user_id) and int(expected_user_id) > 0):
+        raise ApiError(400, "A positive expected_user_id is required")
+    if int(expected_user_id) != user["id"]:
+        raise ApiError(409, "The offline entry belongs to a different signed-in account")
+    if operation != "create" or not re.fullmatch(r"tmp-[a-f0-9]{32}", offline_id):
+        raise ApiError(400, "Offline replay requires a create operation and a valid offline_id")
+    body = await body_of(request)
+    if not isinstance(body, dict):
+        raise ApiError(400, "Expected a time entry object")
+    entry = domain.replay_time_entry_create(store, wid, user, body, offline_id)
+    return domain.ser_time_entry(entry, domain.tag_name_map(store, wid, fresh=True))
 
 
 @router.get("/workspaces/{wid}/time_entries/{te_id}")

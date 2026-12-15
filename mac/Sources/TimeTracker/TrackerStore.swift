@@ -1,4 +1,6 @@
 import AppKit
+import CryptoKit
+import Darwin
 import Foundation
 import SwiftUI
 import TimeTrackerCore
@@ -47,9 +49,14 @@ final class TrackerStore: ObservableObject {
     @Published private(set) var isReachable = true
     /// Shown when the token was rejected.
     @Published private(set) var needsReconnect = false
+    @Published private(set) var hasLegacyOfflineChanges = false
 
     let settings: AppSettings
-    let queue: OfflineQueue
+    private let desktopLease: Int32?
+    private var queue = OfflineQueue()
+    private var accountDirectory: URL?
+    private var workspaceIDs = Set<Int>()
+    @Published private(set) var accountGeneration = UUID()
     private var client: APIClient?
     private var pollTask: Task<Void, Never>?
     private var flushing = false
@@ -71,10 +78,14 @@ final class TrackerStore: ObservableObject {
 
     init(settings: AppSettings) {
         self.settings = settings
-        self.queue = OfflineQueue(fileURL: Self.supportDirectory.appendingPathComponent("offline-queue.json"))
-        self.pendingCount = queue.count
+        desktopLease = Self.acquireDesktopLease()
+        guard desktopLease != nil else {
+            syncState = .failed("Time Tracker is already open, or its local folder could not be locked.")
+            return
+        }
+        let legacy = OfflineQueue(fileURL: Self.supportDirectory.appendingPathComponent("offline-queue.json"))
+        hasLegacyOfflineChanges = !legacy.isEmpty || legacy.unreadable
         settings.onSyncedChange = { [weak self] changed in self?.pushPreferences(changed) }
-        loadSnapshot()
         reachability.onChange = { [weak self] ok in
             guard let self else { return }
             self.isReachable = ok
@@ -82,10 +93,27 @@ final class TrackerStore: ObservableObject {
         }
         reachability.start()
         if let token = Keychain.read(), let base = URL(string: settings.data.serverURL), !settings.data.serverURL.isEmpty {
-            client = APIClient(baseURL: base, token: token)
+            let saved = APIClient(baseURL: base, token: token)
+            client = saved
+            if let data = try? Data(contentsOf: Self.bindingURL(saved)),
+               let id = try? JSONDecoder().decode(Int.self, from: data), id > 0 {
+                selectAccount(saved, userId: id)
+            }
             syncState = .syncing
             startPolling()
         }
+    }
+
+    deinit {
+        if let desktopLease { close(desktopLease) }
+    }
+
+    private static func acquireDesktopLease() -> Int32? {
+        let path = supportDirectory.appendingPathComponent("desktop.lock").path
+        let file = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard file >= 0 else { return nil }
+        guard flock(file, LOCK_EX | LOCK_NB) == 0 else { close(file); return nil }
+        return file
     }
 
     var isConnected: Bool { client != nil }
@@ -98,17 +126,17 @@ final class TrackerStore: ObservableObject {
 
     @discardableResult
     func connect(token: String, base: URL, canConnect: () -> Bool = { true }) async throws -> Bool {
+        guard desktopLease != nil else { throw APIError.network("Open the existing Time Tracker app to connect.") }
         let c = APIClient(baseURL: base, token: token)
         let session = try await c.session()
         guard canConnect() else { return false }
+        guard !flushing else { throw APIError.network("Wait for the current offline sync before reconnecting.") }
         guard Keychain.write(token) else { throw APIError.network("Could not save the token in the Keychain") }
         settings.data.serverURL = base.absoluteString
         pollTask?.cancel(); pollTask = nil
         streamTask?.cancel(); streamTask = nil
-        lastSince = nil; lastWindow = nil; serverSeen = [:]
         client = c
-        user = session.user
-        workspaceId = session.user.defaultWorkspaceId ?? session.workspaces.first?.id
+        acceptSession(session, client: c)
         if let w = session.webBaseUrl, let u = URL(string: w), !w.isEmpty { webBaseURL = u }
         needsReconnect = false
         syncState = .syncing
@@ -118,14 +146,15 @@ final class TrackerStore: ObservableObject {
     }
 
     func disconnect() {
+        guard desktopLease != nil else { return }
+        guard !flushing else { syncState = .failed("Wait for the current offline sync before disconnecting."); return }
         pollTask?.cancel(); pollTask = nil
         Keychain.delete()
         lastSince = nil; lastWindow = nil; serverSeen = [:]
-        client = nil; user = nil; workspaceId = nil; entries = []; projects = []; clients = []; tags = []; favorites = []
-        queue.clear(); pendingCount = 0; goals = []; invitations = []
+        client = nil
+        resetAccount()
         streamTask?.cancel(); streamTask = nil
         syncState = .notConnected
-        try? FileManager.default.removeItem(at: Self.supportDirectory.appendingPathComponent("cache.json"))
     }
 
     // MARK: refresh & polling
@@ -135,37 +164,48 @@ final class TrackerStore: ObservableObject {
         do {
             if lastSince == nil || user == nil || workspaceId == nil {
                 let s = try await client.session()
-                user = s.user; workspaceId = s.user.defaultWorkspaceId ?? s.workspaces.first?.id
+                guard matches(client), !Task.isCancelled else { return }
+                acceptSession(s, client: client)
                 if let w = s.webBaseUrl, !w.isEmpty { webBaseURL = URL(string: w) }
             }
             await flushQueue()
+            guard matches(client), !Task.isCancelled else { return }
             async let p = try? client.projects()
             async let c = try? client.clients()
             async let t = try? client.tags()
             async let f = try? client.favorites()
             async let prefs = try? client.preferences()
             try await fetchEntriesWindow()
+            guard matches(client), !Task.isCancelled else { return }
             markSynced()
             saveSnapshot()
             let (pp, cc, tt, ff, pr) = await (p, c, t, f, prefs)
             try Task.checkCancellation()
+            guard matches(client) else { return }
             if let pp { projects = pp }
             if let cc { clients = cc }
             if let tt { tags = tt }
             if let ff { favorites = ff }
             if let pr { settings.applyServer(pr) }
-            reminderStatus = try? await client.reminderStatus()
+            let reminder = try? await client.reminderStatus()
+            guard matches(client) else { return }
+            reminderStatus = reminder
             await refreshExtras()
+            guard matches(client), !Task.isCancelled else { return }
             markSynced()
             saveSnapshot()
-        } catch { if !Task.isCancelled { handle(error) } }
+        } catch { if matches(client), !Task.isCancelled { handle(error) } }
     }
 
     /// Goal progress and pending shared-entry invitations (best effort; older servers may lack them).
     func refreshExtras() async {
         guard let client else { return }
-        if let g = try? await client.goals() { goals = g }
-        if let i = try? await client.entryInvitations() { invitations = i }
+        if let g = try? await client.goals(), matches(client) { goals = g }
+        if let i = try? await client.entryInvitations(), matches(client) { invitations = i }
+    }
+
+    private func matches(_ client: APIClient) -> Bool {
+        self.client?.token == client.token && self.client?.baseURL == client.baseURL
     }
 
     func respond(to invitation: EntryInvitation, accept: Bool) {
@@ -306,7 +346,9 @@ final class TrackerStore: ObservableObject {
 
     private func markSynced() {
         needsReconnect = false
-        syncState = queue.isEmpty ? .synced : .syncing
+        if queue.unreadable { syncState = .failed("The offline queue could not be read. Its file is still saved on this Mac.") }
+        else if queue.isEmpty { syncState = .synced }
+        else if queue.lastError == nil { syncState = .syncing }
         pendingCount = queue.count
     }
 
@@ -324,11 +366,28 @@ final class TrackerStore: ObservableObject {
     func flushQueue() async {
         guard let client, !flushing, !queue.isEmpty else { return }
         flushing = true
+        defer { flushing = false }
         syncState = .syncing
-        let outcome = await queue.replay(using: APIQueueExecutor(client: client), onCreated: { [weak self] temp, created in
-            Task { @MainActor in self?.replaceTemp(temp, with: created) }
+        let session: TTSession
+        do {
+            session = try await client.session()
+            guard matches(client) else { return }
+            acceptSession(session, client: client)
+        } catch {
+            if matches(client) { handle(error) }
+            return
+        }
+        let currentQueue = queue
+        let executor = APIQueueExecutor(client: client, replayUserId: session.user.id)
+        let outcome = await queue.replay(using: executor, workspaces: workspaceIDs,
+                                         onCreated: { [weak self] temp, created in
+            Task { @MainActor in
+                guard let self, self.queue === currentQueue else { return }
+                self.replaceTemp(temp, with: created)
+            }
         })
-        flushing = false
+        guard matches(client), queue === currentQueue else { return }
+        restorePendingEntries()
         pendingCount = queue.count
         switch outcome {
         case .empty: break
@@ -337,14 +396,29 @@ final class TrackerStore: ObservableObject {
             try? await fetchEntriesWindow()
             saveSnapshot()
         case .offline: syncState = .offline
-        case .failed(let message, _): syncState = .failed(message)
+        case .failed(let message, _):
+            needsReconnect = message == APIError.unauthorized.localizedDescription
+            syncState = .failed(message)
         }
+        saveSnapshot()
     }
 
     /// Retry after a failure, or drop the blocking operation when `discard` is true.
-    func retrySync(discardFirst: Bool = false) {
-        if discardFirst { queue.dropFirst(); pendingCount = queue.count }
+    func retrySync(discarding operation: UUID? = nil) {
+        if let operation {
+            guard !flushing, queue.dropFirst(expectedId: operation, discardDependent: true) else { return }
+            restorePendingEntries(from: Array(serverSeen.values))
+            pendingCount = queue.count
+            entriesChanged()
+            saveSnapshot()
+        }
         Task { await flushQueue(); await pollOnce() }
+    }
+
+    var pendingSyncMessage: String? { queue.lastError }
+    var blockedOperation: UUID? {
+        guard case .failed = syncState, queue.lastError != nil, !needsReconnect else { return nil }
+        return queue.pending.first?.id
     }
 
     private func scheduleFlush() {
@@ -367,21 +441,29 @@ final class TrackerStore: ObservableObject {
 
     /// Creates an entry locally with a temp id and queues it. Returns the temp id.
     @discardableResult
-    func createEntry(_ n: NewEntry) -> Int {
+    func createEntry(_ n: NewEntry, sync: Bool = true) -> Int? {
+        guard accountDirectory != nil, workspaceIDs.contains(n.workspaceId) else {
+            syncState = .failed("Connect once to confirm your workspace before recording offline.")
+            return nil
+        }
         let temp = queue.allocateTempId()
+        guard saveChange(.create(tempId: temp, entry: n)) else { return nil }
         let local = TTTimeEntry(id: temp, workspaceId: n.workspaceId, projectId: n.projectId, taskId: n.taskId, billable: n.billable,
                                 start: n.start, stop: n.stop, description: n.description, tagIds: n.tagIds, tags: n.tags, userId: user?.id)
         entries.insert(local, at: 0)
         entries.sort { $0.start > $1.start }
-        queue.enqueue(.create(tempId: temp, entry: n))
         entriesChanged()
-        scheduleFlush()
+        if sync { scheduleFlush() }
+        else { pendingCount = queue.count; saveSnapshot() }
         return temp
     }
 
     @discardableResult
     func startTimer(_ draft: DraftEntry = DraftEntry(), at start: Date = Date(), billable: Bool = true) -> Int? {
-        guard let ws = workspaceId else { return nil }
+        guard let ws = workspaceId else {
+            syncState = .failed("Connect once to confirm your workspace before recording offline.")
+            return nil
+        }
         var d = draft
         if d.projectId == nil, let p = settings.data.defaultProjectId, projects.contains(where: { $0.id == p }) { d.projectId = p }
         return createEntry(NewEntry(workspaceId: ws, description: d.description, projectId: d.projectId, tagIds: d.tagIds,
@@ -407,7 +489,10 @@ final class TrackerStore: ObservableObject {
         if let entry = activeTimer(id: id) { stopLocal(entry, at: max(at, entry.start)) }
     }
 
-    func stopCurrent(at: Date = Date()) { if let cur = current { stopTimer(id: cur.id, at: at) } }
+    func stopCurrent(at: Date = Date()) -> Bool {
+        guard let entry = current else { return false }
+        return stopLocal(entry, at: max(at, entry.start))
+    }
 
     func createTag(name: String, workspaceId: Int?) async throws -> TTTag {
         guard let client, let workspaceId = workspaceId ?? self.workspaceId else { throw APIError.notConfigured }
@@ -429,34 +514,51 @@ final class TrackerStore: ObservableObject {
         tags = fetched
     }
 
-    private func stopLocal(_ e: TTTimeEntry, at: Date) {
+    @discardableResult
+    private func stopLocal(_ e: TTTimeEntry, at: Date) -> Bool {
+        guard saveChange(.stop(id: e.id, workspaceId: e.workspaceId, at: at)) else { return false }
         if let i = entries.firstIndex(where: { $0.id == e.id }) {
             entries[i].stop = at
             entries[i].duration = Int(at.timeIntervalSince(e.start))
         }
-        queue.enqueue(.stop(id: e.id, workspaceId: e.workspaceId, at: at))
         entriesChanged()
         scheduleFlush()
+        return true
     }
 
-    func update(_ id: Int, patch: EntryPatch) {
-        guard !patch.isEmpty, let i = entries.firstIndex(where: { $0.id == id }) else { return }
+    @discardableResult
+    func update(_ id: Int, patch: EntryPatch) -> Bool {
+        if patch.isEmpty { return true }
+        guard let i = entries.firstIndex(where: { $0.id == id }) else { return false }
         let e = entries[i]
-        entries[i] = patch.apply(to: e)
-        entries.sort { $0.start > $1.start }
         // Record what the server last had for the fields we send, so replay can merge per field.
         let withBase = id > 0 ? patch.recordingBase(from: serverSeen[id] ?? e) : patch
-        queue.enqueue(.update(id: id, workspaceId: e.workspaceId, patch: withBase))
+        guard saveChange(.update(id: id, workspaceId: e.workspaceId, patch: withBase)) else { return false }
+        entries[i] = patch.apply(to: e)
+        entries.sort { $0.start > $1.start }
         entriesChanged()
         scheduleFlush()
+        return true
     }
 
     func delete(_ id: Int) {
         guard let e = entries.first(where: { $0.id == id }) else { return }
+        guard saveChange(.delete(id: id, workspaceId: e.workspaceId)) else { return }
         entries.removeAll { $0.id == id }
-        queue.enqueue(.delete(id: id, workspaceId: e.workspaceId))
         entriesChanged()
         scheduleFlush()
+    }
+
+    private func saveChange(_ operation: QueuedOperation) -> Bool {
+        guard workspaceIDs.contains(operation.workspaceId) else {
+            syncState = .failed("You can't record time in this workspace.")
+            return false
+        }
+        guard accountDirectory != nil, queue.enqueue(operation) else {
+            syncState = .failed("The time change was not saved on this Mac.")
+            return false
+        }
+        return true
     }
 
     /// Apply the result of an idle decision (see `IdleResolver`).
@@ -542,47 +644,58 @@ final class TrackerStore: ObservableObject {
         guard let cur = activeTimer(id: id), stopping.insert(cur.id).inserted else { return nil }
         defer { stopping.remove(cur.id) }
         let at = max(at, cur.start)
+        let activeQueue = queue
         if let client, queue.isEmpty, !cur.isLocalOnly {
             do {
                 let done = try await client.stopEntry(workspaceId: cur.workspaceId, id: cur.id, at: at)
-                guard self.client?.token == client.token, self.client?.baseURL == client.baseURL else { return nil }
+                guard matches(client), queue === activeQueue else { return "The connected account changed. Reload your entries." }
                 if let i = entries.firstIndex(where: { $0.id == cur.id }) { entries[i] = done }
                 noteServer([done])
                 entriesChanged(); markSynced(); saveSnapshot()
                 return nil
             } catch let e as APIError {
+                guard matches(client), queue === activeQueue else { return "The connected account changed. Reload your entries." }
                 if let m = e.requiredFieldsMessage { return m }
                 if !e.isTransient { handle(e); return e.localizedDescription }
                 // offline: fall through to the queue
-            } catch {}
+            } catch {
+                guard matches(client), queue === activeQueue else { return "The connected account changed. Reload your entries." }
+            }
         }
-        stopTimer(id: id, at: at)
-        return nil
+        return stopLocal(cur, at: at) ? nil : "The timer stop was not saved on this Mac."
     }
 
     /// Creates a completed entry (manual entry form). Returns a message on a server refusal, leaving the form open.
     func createChecked(_ n: NewEntry) async -> String? {
-        if let client, queue.isEmpty {
-            do {
-                let made = try await client.createEntry(n)
-                entries.insert(made, at: 0); entries.sort { $0.start > $1.start }
-                entriesChanged(); markSynced(); saveSnapshot()
-                return nil
-            } catch let e as APIError {
-                if let m = e.requiredFieldsMessage { return m }
-                if !e.isTransient { handle(e); return e.localizedDescription }
-            } catch {}
+        if case .failed(let reason) = syncState, queue.lastError != nil {
+            return "Resolve the pending change before recording this entry. \(reason)"
         }
-        createEntry(n)
+        let currentQueue = queue
+        guard let temp = createEntry(n, sync: false) else { return "The time entry was not saved on this Mac." }
+        await flushQueue()
+        guard queue === currentQueue else { return "The connected account changed. Reload your entries." }
+        if case .failed(let reason) = syncState, queue.pending.first?.op.targetId == temp {
+            return "This entry is saved on this Mac. Retry or discard the pending change from the sync status before recording it again. \(reason)"
+        }
         return nil
     }
 
-    func splitChecked(_ entry: TTTimeEntry, at minute: Date) async -> String? {
+    func owns(_ entry: TTTimeEntry) -> Bool {
+        canChange(ScopedTimeEntry(entry: entry, account: accountGeneration))
+    }
+
+    private func canChange(_ selection: ScopedTimeEntry) -> Bool {
+        selection.belongs(to: accountGeneration, userId: user?.id, workspaces: workspaceIDs)
+    }
+
+    func splitChecked(_ selection: ScopedTimeEntry, at minute: Date) async -> String? {
+        guard canChange(selection) else { return "The connected account changed. Reload your entries." }
+        let entry = selection.entry
         let id = queue.resolve(entry.id)
         guard let client, queue.isEmpty, id > 0 else { return "Finish syncing this entry before splitting it." }
         do {
             let parts = try await client.splitEntry(workspaceId: entry.workspaceId, id: id, at: minute)
-            guard self.client?.token == client.token, self.client?.baseURL == client.baseURL else {
+            guard matches(client), canChange(selection) else {
                 return "The connected account changed. Reload your entries."
             }
             let window = entryWindow(at: Date())
@@ -595,9 +708,14 @@ final class TrackerStore: ObservableObject {
         } catch { return error.localizedDescription }
     }
 
-    func updateChecked(_ id: Int, patch: EntryPatch, observed: TTTimeEntry? = nil) async -> String? {
+    func updateChecked(_ id: Int, patch: EntryPatch, account: UUID, observed: TTTimeEntry? = nil) async -> String? {
+        guard account == accountGeneration else { return "The connected account changed. Reload your entries." }
+        let activeQueue = queue
         let cached = entries.first { $0.id == id }
         guard let e = cached ?? observed else { return "This entry is no longer available." }
+        guard canChange(ScopedTimeEntry(entry: e, account: account)), observed.map(owns) ?? true else {
+            return "This entry is not in the connected account."
+        }
         if let observed, let cached, cached.start != observed.start || cached.stop != observed.stop {
             return "The entry’s times changed while you were editing. Try again."
         }
@@ -605,7 +723,7 @@ final class TrackerStore: ObservableObject {
             do {
                 let sent = patch.recordingBase(from: observed ?? serverSeen[id] ?? e)
                 let result = try await client.updateEntryMerged(workspaceId: e.workspaceId, id: id, patch: sent)
-                guard self.client?.token == client.token, self.client?.baseURL == client.baseURL else {
+                guard matches(client), queue === activeQueue else {
                     return "The connected account changed. Reload the calendar."
                 }
                 var done = result.entry
@@ -622,15 +740,17 @@ final class TrackerStore: ObservableObject {
                 entriesChanged(); markSynced(); saveSnapshot()
                 return result.merge.keptServer.isEmpty ? nil : "Some times changed on the server. The latest times are shown."
             } catch let err as APIError {
+                guard matches(client), queue === activeQueue else { return "The connected account changed. Reload your entries." }
                 if let m = err.requiredFieldsMessage { return m }
                 if !err.isTransient { handle(err); return err.localizedDescription }
-            } catch {}
+            } catch {
+                guard matches(client), queue === activeQueue else { return "The connected account changed. Reload your entries." }
+            }
         }
         guard entries.contains(where: { $0.id == id }) else {
             return "Connect and finish syncing to edit this older entry, or open the web app."
         }
-        update(id, patch: patch)
-        return nil
+        return update(id, patch: patch) ? nil : "The time entry change was not saved on this Mac."
     }
 
     // MARK: preferences
@@ -658,19 +778,84 @@ final class TrackerStore: ObservableObject {
     private struct Snapshot: Codable {
         var user: TTUser?; var workspaceId: Int?
         var entries: [TTTimeEntry]; var projects: [TTProject]; var clients: [TTClient]; var tags: [TTTag]; var favorites: [TTFavorite]
+        var serverEntries: [TTTimeEntry]
+        var workspaceIDs: Set<Int>
     }
-    private var snapshotURL: URL { Self.supportDirectory.appendingPathComponent("cache.json") }
+
+    private static func serverKey(_ client: APIClient) -> String {
+        let server = client.baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return SHA256.hash(data: Data(server.utf8)).description
+    }
+
+    private static func bindingURL(_ client: APIClient) -> URL {
+        let key = SHA256.hash(data: Data((serverKey(client) + "\u{0}" + client.token).utf8)).description
+        return supportDirectory.appendingPathComponent("account-\(key).json")
+    }
+
+    private func acceptSession(_ session: TTSession, client: APIClient) {
+        selectAccount(client, userId: session.user.id)
+        user = session.user
+        workspaceIDs = Set(session.workspaces.map(\.id))
+        let defaultWorkspaceId = session.user.defaultWorkspaceId
+        workspaceId = session.workspaces.first { $0.id == defaultWorkspaceId }?.id ?? session.workspaces.first?.id
+        serverSeen = serverSeen.filter { workspaceIDs.contains($0.value.workspaceId) }
+        restorePendingEntries()
+        if let data = try? JSONEncoder().encode(session.user.id) {
+            try? data.write(to: Self.bindingURL(client), options: .atomic)
+        }
+        saveSnapshot()
+    }
+
+    private func selectAccount(_ client: APIClient, userId: Int) {
+        let directory = Self.supportDirectory.appendingPathComponent("accounts", isDirectory: true)
+            .appendingPathComponent(Self.serverKey(client), isDirectory: true)
+            .appendingPathComponent(String(userId), isDirectory: true)
+        guard accountDirectory != directory else { return }
+        resetAccount()
+        accountDirectory = directory
+        queue = OfflineQueue(fileURL: directory.appendingPathComponent("offline-queue.json"))
+        pendingCount = queue.count
+        loadSnapshot()
+    }
+
+    private func resetAccount() {
+        accountDirectory = nil
+        accountGeneration = UUID()
+        workspaceIDs = []
+        queue = OfflineQueue(); pendingCount = 0
+        lastSince = nil; lastWindow = nil; serverSeen = [:]
+        user = nil; workspaceId = nil; entries = []; projects = []; clients = []; tags = []; favorites = []
+        goals = []; invitations = []; reminderStatus = nil; webBaseURL = nil
+        streamTask?.cancel(); streamTask = nil
+        prefPushTask?.cancel(); pendingPrefPush = [:]
+    }
+
+    private var snapshotURL: URL? { accountDirectory?.appendingPathComponent("cache.json") }
 
     private func saveSnapshot() {
-        let s = Snapshot(user: user, workspaceId: workspaceId, entries: entries, projects: projects, clients: clients, tags: tags, favorites: favorites)
+        guard let accountDirectory, let snapshotURL else { return }
+        let s = Snapshot(user: user, workspaceId: workspaceId, entries: entries, projects: projects, clients: clients,
+                         tags: tags, favorites: favorites, serverEntries: Array(serverSeen.values), workspaceIDs: workspaceIDs)
+        try? FileManager.default.createDirectory(at: accountDirectory, withIntermediateDirectories: true)
         if let d = try? JSONEncoder().encode(s) { try? d.write(to: snapshotURL, options: .atomic) }
     }
 
     private func loadSnapshot() {
-        guard let d = try? Data(contentsOf: snapshotURL), let s = try? JSONDecoder().decode(Snapshot.self, from: d) else { return }
-        user = s.user; workspaceId = s.workspaceId; projects = s.projects
+        if let snapshotURL, let data = try? Data(contentsOf: snapshotURL),
+           let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) {
+            user = snapshot.user; workspaceId = snapshot.workspaceId; projects = snapshot.projects
+            clients = snapshot.clients; tags = snapshot.tags; favorites = snapshot.favorites
+            workspaceIDs = snapshot.workspaceIDs
+            noteServer(snapshot.serverEntries)
+            entries = snapshot.entries
+        }
+        restorePendingEntries()
+    }
+
+    private func restorePendingEntries(from base: [TTTimeEntry]? = nil) {
+        let projected = queue.projectedEntries(over: base ?? entries, userId: user?.id)
+            .filter { workspaceIDs.contains($0.workspaceId) }
         let window = entryWindow(at: Date())
-        entries = queue.isEmpty ? s.entries.filter { shouldKeep($0, in: window) } : s.entries
-        clients = s.clients; tags = s.tags; favorites = s.favorites
+        entries = queue.isEmpty ? projected.filter { shouldKeep($0, in: window) } : projected
     }
 }

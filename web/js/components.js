@@ -1,6 +1,6 @@
 // Shared interactive components: project picker, tag picker, time editor.
 import { h, icon, popover, dot, toastError, textDialog } from './ui.js';
-import { state, projectById, clientById, emit, canCreateProjects } from './state.js';
+import { state, projectById, clientById, emit, canCreateProjects, loadMeta } from './state.js';
 import { post } from './api.js';
 import { parseClock, tzParts, zonedToMs, parseDayKey, dayKey, formatClockHM } from './time.js';
 

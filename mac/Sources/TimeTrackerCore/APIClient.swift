@@ -176,6 +176,28 @@ public struct APIClient: Sendable {
     }
 
     public func createEntry(_ n: NewEntry) async throws -> TTTimeEntry {
+        let data = try await perform(request("POST", "/api/v9/workspaces/\(n.workspaceId)/time_entries", body: entryCreateBody(n)))
+        return try decode(TTTimeEntry.self, from: data)
+    }
+
+    public func replayCreate(_ entry: NewEntry, operation: UUID, userId: Int) async throws -> TTTimeEntry {
+        let id = "tmp-" + operation.uuidString.lowercased().filter { $0 != "-" }
+        let query = [("expected_user_id", String(userId)), ("operation", "create"), ("offline_id", id)]
+        do {
+            let path = "/api/v9/workspaces/\(entry.workspaceId)/offline-replay/v1"
+            let data = try await perform(request("POST", path, query: query, body: entryCreateBody(entry)))
+            guard let created = try? decode(TTTimeEntry.self, from: data), created.id > 0,
+                  created.workspaceId == entry.workspaceId, created.userId == userId else {
+                throw APIError.http(status: 503, message: "The server did not acknowledge the time entry.")
+            }
+            return created
+        } catch APIError.http(let status, let message)
+            where status == 405 || status == 404 && (message == "Not Found" || message == #"{"detail":"Not Found"}"#) {
+            throw APIError.http(status: 503, message: "The server does not support offline sync yet.")
+        }
+    }
+
+    private func entryCreateBody(_ n: NewEntry) -> [String: Any] {
         var body: [String: Any] = [
             "workspace_id": n.workspaceId,
             "description": n.description,
@@ -193,8 +215,7 @@ public struct APIClient: Sendable {
         if let t = n.taskId { body["task_id"] = t }
         if !n.tagIds.isEmpty { body["tag_ids"] = n.tagIds }
         if !n.tags.isEmpty { body["tags"] = n.tags }
-        let data = try await perform(request("POST", "/api/v9/workspaces/\(n.workspaceId)/time_entries", body: body))
-        return try decode(TTTimeEntry.self, from: data)
+        return body
     }
 
     /// Stops a running entry at `at` (defaults to now on the server) by updating its stop time.

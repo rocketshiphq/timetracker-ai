@@ -70,6 +70,7 @@ export function formDialog({ title, body, submitLabel = 'Save', wide = false, da
     onOpen: (dlg, close) => {
       closeFn = close;
       dlg.addEventListener('keydown', (e) => {
+        if (e.defaultPrevented || e.target.closest?.('.popover')) return;
         if (e.key === 'Enter' && e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && !e.isComposing) { e.preventDefault(); run(); }
       });
     },

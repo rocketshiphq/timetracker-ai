@@ -1,8 +1,17 @@
-// Lets `node --test web/tests` work on every Node version: newer Node treats the argument as a
-// module path (and resolves a directory to index.js) instead of recursing into it. This loads every
-// *.test.mjs file in this directory so they all run in this one test process.
-const fs = require('node:fs');
-const path = require('node:path');
-for (const f of fs.readdirSync(__dirname).sort()) {
-  if (f.endsWith('.test.mjs')) require(path.join(__dirname, f));
-}
+// Node 22 resolves `node --test web/tests` to this file. Pass each test file to
+// the runner so suites with their own browser mocks and app state stay isolated.
+const { spawnSync } = require('node:child_process');
+const { readdirSync } = require('node:fs');
+const { join } = require('node:path');
+
+const files = readdirSync(__dirname).filter((file) => file.endsWith('.test.mjs')).sort()
+  .map((file) => join(__dirname, file));
+if (!files.length) throw new Error('No web test files found');
+
+const env = { ...process.env };
+delete env.NODE_TEST_CONTEXT; // Start a runner, not another worker of the outer runner.
+const result = spawnSync(process.execPath, [...process.execArgv, '--test', ...files], {
+  env, stdio: 'inherit',
+});
+if (result.error) throw result.error;
+process.exitCode = result.status ?? 1;

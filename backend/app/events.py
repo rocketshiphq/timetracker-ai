@@ -26,15 +26,24 @@ def _clean(doc):
 
 
 def emit(store, wid: int, actor: dict | None, action: str, entity: str, before: dict | None, after: dict | None) -> None:
+    store.put("audit_log", audit_record(store.next_id(), wid, actor, action, entity, before, after))
+    dispatch_webhooks(store, wid, actor, action, entity, after or before)
+
+
+def audit_record(event_id: int, wid: int, actor: dict | None, action: str,
+                 entity: str, before: dict | None, after: dict | None) -> dict:
     entity_id = (after or before or {}).get("id")
     t = now()
-    store.put("audit_log", {
-        "id": store.next_id(), "workspace_id": int(wid), "user_id": (actor or {}).get("id"),
+    return {
+        "id": event_id, "workspace_id": int(wid), "user_id": (actor or {}).get("id"),
         "user_email": (actor or {}).get("email"), "action": action, "entity": entity, "entity_id": entity_id,
         "before": _clean(before), "after": _clean(after), "at": iso(t), "at_ts": t.timestamp(),
-    })
+    }
+
+
+def dispatch_webhooks(store, wid, actor, action, entity, payload):
     try:
-        _dispatch_webhooks(store, wid, actor, action, entity, after or before)
+        _dispatch_webhooks(store, wid, actor, action, entity, payload)
     except Exception:  # webhooks must never break a write
         log.exception("webhook dispatch failed")
 

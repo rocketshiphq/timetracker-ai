@@ -292,7 +292,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     }
 
     func showManualEntry(_ entry: TTTimeEntry?) {
-        if let entry { manualModel.load(entry) } else { manualModel.reset() }
+        if let entry {
+            guard store.owns(entry) else { return }
+            manualModel.load(entry, store: store)
+        } else { manualModel.reset() }
         showWindow("manual", title: "Time entries", size: NSSize(width: 760, height: 480)) {
             AnyView(ManualEntryView(store: store, model: manualModel))
         }
@@ -322,8 +325,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     // MARK: actions
 
     func stopTimer(id: Int) {
+        let account = store.accountGeneration
         Task {
+            guard account == store.accountGeneration else { return }
             if let message = await store.stopTimerChecked(id: id) {
+                guard account == store.accountGeneration else { return }
                 NSApp.activate(ignoringOtherApps: true)
                 let a = NSAlert()
                 a.messageText = "The timer is still running"

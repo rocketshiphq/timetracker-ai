@@ -175,4 +175,73 @@ final class OfflineQueueTests: XCTestCase {
         XCTAssertEqual(executor.log, ["stop 9001"])
         XCTAssertTrue(OfflineQueue(fileURL: url).isEmpty)
     }
+
+    func testCreateReceiptSurvivesRelaunchAndKeepsLaterStopSeparate() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("tt-queue-\(UUID().uuidString)/queue.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let queue = OfflineQueue(fileURL: url)
+        let tempId = start(queue, "Keep this time")
+        let stop = date("2026-10-22T09:00:00Z")
+        let transport = MockTransport { _ in throw APIError.network("Response was lost") }
+        let client = APIClient(baseURL: URL(string: "https://example.test")!, token: "test", transport: transport)
+        let executor = APIQueueExecutor(client: client, replayUserId: 7)
+        let lost = await queue.replay(using: executor)
+        XCTAssertEqual(lost, .offline(remaining: 1))
+
+        let relaunched = OfflineQueue(fileURL: url)
+        XCTAssertTrue(relaunched.enqueue(.stop(id: tempId, workspaceId: 100, at: stop)))
+        XCTAssertEqual(relaunched.count, 2)
+        let restored = try XCTUnwrap(relaunched.projectedEntries(over: [], userId: 7).first)
+        XCTAssertEqual(restored.id, tempId)
+        XCTAssertEqual(restored.stop, stop)
+
+        let recorded = TTTimeEntry(id: 9001, workspaceId: 100, start: date("2026-10-22T08:00:00Z"),
+                                   description: "Keep this time", userId: 7)
+        transport.handler = { _ in (200, try JSONEncoder().encode(recorded)) }
+        let result = await relaunched.replay(using: executor)
+        XCTAssertEqual(result, .synced(sent: 2))
+        XCTAssertEqual(transport.calls.map(\.path), ["/api/v9/workspaces/100/offline-replay/v1",
+                                                    "/api/v9/workspaces/100/offline-replay/v1",
+                                                    "/api/v9/workspaces/100/time_entries/9001"])
+        XCTAssertEqual(transport.calls[0].query, transport.calls[1].query)
+        XCTAssertTrue(transport.calls[0].query?.contains("expected_user_id=7") ?? false)
+        XCTAssertEqual(transport.calls[0].body, transport.calls[1].body)
+        XCTAssertEqual(relaunched.resolve(tempId), 9001)
+    }
+
+    func testUnreadableQueueIsPreservedWhenAnEntryCannotBeSaved() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("tt-queue-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let original = Data("incomplete queue file".utf8)
+        try original.write(to: url)
+        let queue = OfflineQueue(fileURL: url)
+        XCTAssertTrue(queue.unreadable)
+        XCTAssertFalse(queue.enqueue(.delete(id: 3, workspaceId: 100)))
+        XCTAssertEqual(queue.count, 0)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
+    func testReplayHoldsChangesFromAWorkspaceNoLongerInTheSession() async {
+        let queue = OfflineQueue()
+        queue.enqueue(.stop(id: 3, workspaceId: 100, at: Date()))
+        let executor = FakeExecutor()
+        let blocked = await queue.replay(using: executor, workspaces: [200])
+        guard case .failed(let reason, 1) = blocked else { return XCTFail("Expected a blocked change: \(blocked)") }
+        XCTAssertTrue(reason.contains("workspace you can no longer access"))
+        XCTAssertTrue(executor.log.isEmpty)
+        XCTAssertEqual(queue.pending.first?.op.workspaceId, 100)
+        let restored = await queue.replay(using: executor, workspaces: [100, 200])
+        XCTAssertEqual(restored, .synced(sent: 1))
+        XCTAssertEqual(executor.log, ["stop 3"])
+    }
+
+    func testEntrySelectionIsRejectedAfterChangingAccountsEvenIfIdsMatch() {
+        let originalAccount = UUID()
+        let entry = TTTimeEntry(id: -1, workspaceId: 100, start: Date(), userId: 7)
+        let selection = ScopedTimeEntry(entry: entry, account: originalAccount)
+        XCTAssertTrue(selection.belongs(to: originalAccount, userId: 7, workspaces: [100]))
+        XCTAssertFalse(selection.belongs(to: UUID(), userId: 7, workspaces: [100]))
+        XCTAssertFalse(selection.belongs(to: originalAccount, userId: 8, workspaces: [100]))
+        XCTAssertFalse(selection.belongs(to: originalAccount, userId: 7, workspaces: [200]))
+    }
 }

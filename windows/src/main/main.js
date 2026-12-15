@@ -415,6 +415,10 @@ function ipc() {
     try { return { ok: true, value: await fn(...a) }; }
     catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
   });
+  const accountAction = (fn) => (generation, ...args) => {
+    if (generation !== controller.state.accountGeneration) throw new Error('The active Time Tracker account changed.');
+    return fn(...args);
+  };
   h('state:get', () => snapshot());
   h('work-sign-in', startWorkSignIn);
   h('work-sign-in:code', (input) => {
@@ -425,20 +429,20 @@ function ipc() {
   });
   h('connect', connectWithToken);
   h('disconnect', () => { beginConnectionChange(); controller.disconnect(); pushState(); });
-  h('timer:start', (p) => controller.startTimer(p || {}));
-  h('timer:stop', (id) => controller.stopTimer(undefined, id));
-  h('tag:create', (name) => controller.createTag(name));
+  h('timer:start', accountAction((p) => controller.startTimer(p || {})));
+  h('timer:stop', accountAction((id) => controller.stopTimer(undefined, id)));
+  h('tag:create', accountAction((name) => controller.createTag(name)));
   h('timer:toggle', () => controller.running.length > 1 ? showMain('main') : controller.toggleTimer());
-  h('timer:continue', (id) => controller.continueEntry(id));
-  h('entry:suggest', (text, excludeId) => controller.suggestEntryDescriptions(text, excludeId));
-  h('entry:create', (p) => controller.createEntry(p));
-  h('entry:split', (id, at) => controller.splitEntry(id, at));
-  h('entry:update', (id, patch) => controller.updateEntry(id, patch));
-  h('entry:delete', (id) => controller.deleteEntry(id));
+  h('timer:continue', accountAction((id) => controller.continueEntry(id)));
+  h('entry:suggest', accountAction((text, excludeId) => controller.suggestEntryDescriptions(text, excludeId)));
+  h('entry:create', accountAction((p) => controller.createEntry(p)));
+  h('entry:split', accountAction((id, at) => controller.splitEntry(id, at)));
+  h('entry:update', accountAction((id, patch) => controller.updateEntry(id, patch)));
+  h('entry:delete', accountAction((id) => controller.deleteEntry(id)));
   h('sync:now', () => controller.refresh());
   h('queue:retry', () => controller.retryQueue());
-  h('queue:discard', () => controller.discardBlocked());
-  h('prefs:set', async (partial) => { await controller.savePrefs(partial); idle.configure(); pomodoro.configure(); });
+  h('queue:discard', accountAction((operationId) => controller.discardBlocked(operationId)));
+  h('prefs:set', accountAction(async (partial) => { await controller.savePrefs(partial); idle.configure(); pomodoro.configure(); }));
   h('settings:set', (patch) => {
     const cur = store.settings();
     const next = { ...cur, ...patch, shortcuts: { ...cur.shortcuts, ...(patch.shortcuts || {}) } };

@@ -116,26 +116,31 @@ def user_by_email(store: Store, email: str) -> dict | None:
     return next((u for u in store.list("users") if email in user_emails(u)), None)
 
 
-def _company_signin(store: Store, email: str) -> dict:
+def _company_signin(store: Store, email: str, *, allow_provisioning: bool = True) -> dict:
     """A verified company identity may record time in the company workspace."""
     email = email.strip().casefold()
     wid = settings.default_workspace_id
     for attempt in range(3):
-        matches = [u for u in store.list("users", fresh=attempt > 0) if email in user_emails(u)]
+        fresh = not allow_provisioning or attempt > 0
+        matches = [u for u in store.list("users", fresh=fresh) if email in user_emails(u)]
         if len(matches) > 1:
             raise ApiError(409, "Multiple Time Tracker profiles match this account. Ask an admin to link them.")
         account = matches[0] if matches else None
+        if not allow_provisioning and account is None:
+            raise ApiError(403, "An active Time Tracker account is required")
         uid = account["id"] if account else store.next_id()
-        memberships = store.list("workspace_users", uid=uid, fresh=attempt > 0)
+        memberships = store.list("workspace_users", uid=uid, fresh=fresh)
         targets = [m for m in memberships if m["wid"] == wid]
         if len(targets) > 1:
             raise ApiError(409, "Multiple workspace memberships match this account. Ask an admin to link them.")
         member = targets[0] if targets else None
         enabled = account and account.get("active", True)
         has_access = enabled and member and member.get("active", True) and not member.get("inactive")
-        if has_access and account.get("first_company_signin_at"):
+        if has_access and (not allow_provisioning or account.get("first_company_signin_at")):
             return account if account.get("default_workspace_id") in {m["wid"] for m in memberships
                 if m.get("active", True) and not m.get("inactive")} else {**account, "default_workspace_id": wid}
+        if not allow_provisioning:
+            raise ApiError(403, "An active Time Tracker account is required")
 
         if not store.get("workspaces", wid):
             raise ApiError(503, "Company workspace is temporarily unavailable")
@@ -299,21 +304,22 @@ def portal_user(request: Request, store: Store) -> dict:
     return current_user(request, store)
 
 
-def current_user(request: Request, store: Store) -> dict:
+def current_user(request: Request, store: Store, *, allow_provisioning: bool = True) -> dict:
+    invalid = ApiError(403 if allow_provisioning else 401, "Incorrect username and/or password")
     token = _basic_token(request)
     if token:
         u = user_by_token(store, token, request)
         if u:
             return u
-        raise ApiError(403, "Incorrect username and/or password")
+        raise invalid
     bridge = settings.mode == "web" and settings.portal_bridge_secret
     actor = _portal_actor(request) if bridge else None
     if actor and actor.get("scope") == "time-tracker-guest":
         from .guest_auth import guest_user
-        return guest_user(request, store, actor)
+        return guest_user(request, store, actor, allow_provisioning=allow_provisioning)
     email = actor["email"] if actor else (None if bridge else _iap_email(request))
     if email:
         if not re.fullmatch(r"[^@\s]+@" + re.escape(settings.allowed_domain), email.strip(), re.IGNORECASE):
             raise ApiError(403, "Only company accounts can use Time Tracker")
-        return _company_signin(store, email)
-    raise ApiError(403, "Incorrect username and/or password")
+        return _company_signin(store, email, allow_provisioning=allow_provisioning)
+    raise invalid

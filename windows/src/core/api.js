@@ -77,7 +77,7 @@ class ApiClient {
   savePreferences(p) { return this._req('POST', '/api/v9/me/preferences', { body: p }); }
   reminderStatus() { return this._req('GET', '/tt/v1/reminders/status'); }
 
-  createEntry(e) {
+  _createBody(e) {
     const body = {
       workspace_id: e.workspace_id, description: e.description || '', billable: !!e.billable, start: e.start, created_with: CREATED_WITH,
     };
@@ -86,7 +86,31 @@ class ApiClient {
     if (e.task_id != null) body.task_id = e.task_id;
     if (e.tag_ids && e.tag_ids.length) body.tag_ids = e.tag_ids;
     if (e.tags && e.tags.length) body.tags = e.tags;
-    return this._req('POST', `/api/v9/workspaces/${e.workspace_id}/time_entries`, { body });
+    return body;
+  }
+
+  createEntry(e) {
+    return this._req('POST', `/api/v9/workspaces/${e.workspace_id}/time_entries`, { body: this._createBody(e) });
+  }
+
+  async replayCreate(entry, operationId, userId) {
+    const body = this._createBody(entry);
+    const query = { expected_user_id: userId, operation: 'create', offline_id: `tmp-${operationId.replaceAll('-', '')}` };
+    let reply;
+    try {
+      reply = await this._req('POST', `/api/v9/workspaces/${entry.workspace_id}/offline-replay/v1`, { body, query });
+    } catch (error) {
+      if (error.status === 405 || error.status === 404 && /not found/i.test(error.message)) {
+        throw new ApiError('notConfigured', 'The server does not yet support recording offline changes.');
+      }
+      if (error.kind === 'decoding') throw new ApiError('network', error.message);
+      throw error;
+    }
+    if (!Number.isSafeInteger(reply?.id) || reply.id <= 0 ||
+        reply.workspace_id !== entry.workspace_id || reply.user_id !== userId) {
+      throw new ApiError('network', 'The server did not acknowledge the pending entry.');
+    }
+    return reply;
   }
 
   /** PUT with a per-field `_base` so a replayed offline edit never clobbers newer server values. */
@@ -105,9 +129,9 @@ class ApiClient {
   deleteEntry(ws, id) { return this._req('DELETE', `/api/v9/workspaces/${ws}/time_entries/${id}`); }
 
   /** Adapter for OfflineQueue.replay. */
-  executor() {
+  executor(userId) {
     return {
-      create: (e) => this.createEntry(e),
+      create: (e, operationId) => this.replayCreate(e, operationId, userId),
       stop: (ws, id, at) => this.stopEntry(ws, id, at),
       update: (ws, id, patch, base) => this.updateEntry(ws, id, patch, base),
       delete: (ws, id) => this.deleteEntry(ws, id),

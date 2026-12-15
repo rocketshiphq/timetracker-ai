@@ -16,8 +16,10 @@ def guest_bridge(client, monkeypatch):
     monkeypatch.setattr(auth, "settings", replace(auth.settings, mode="web", portal_bridge_secret=SECRET))
 
     def request(method, path, *, email=EMAIL, scope="time-tracker-guest", subject="google-12345", **kwargs):
+        signed_path, _, query = path.partition("?")
         return client.request(method, path, headers={
-            "X-TimeTracker-Actor": signed_actor(path, email=email, method=method, scope=scope, subject=subject),
+            "X-TimeTracker-Actor": signed_actor(signed_path, query=query, email=email, method=method,
+                                               scope=scope, subject=subject),
         }, **kwargs)
     return request
 
@@ -100,6 +102,35 @@ def test_guest_acceptance_keeps_existing_profile_and_time(client, admin, member,
     assert guest_bridge("GET", "/tt/v1/session").json()["user"]["id"] == user["id"]
     assert guest_bridge("GET", "/api/v9/me/time_entries").json()[0]["id"] == existing["id"]
     assert len(store.list("users", email=EMAIL)) == 1
+
+
+def test_guest_replay_requires_an_existing_invitation_registration(client, admin, store, guest_bridge):
+    invitation_id = invite(client, admin).json()["data"][0]["invitation_id"]
+
+    def path(uid, wid=WID, digit="1"):
+        offline_id = "tmp-" + digit * 32
+        return f"/api/v9/workspaces/{wid}/offline-replay/v1?expected_user_id={uid}&operation=create&offline_id={offline_id}"
+
+    data = {"start": iso(now()), "description": "Guest replay"}
+    assert guest_bridge("POST", path(123), json=data).status_code == 403
+    assert store.get("invitations", invitation_id)["status"] == "pending"
+    assert not auth.user_by_email(store, EMAIL)
+
+    session = guest_bridge("GET", "/tt/v1/session")
+    assert session.status_code == 200
+    uid = session.json()["user"]["id"]
+    first = guest_bridge("POST", path(uid), json=data)
+    assert first.status_code == 200, first.text
+    assert first.json()["user_id"] == uid
+    assert guest_bridge("POST", path(uid), json=data).json() == first.json()
+    assert guest_bridge("POST", path(uid), subject="replacement-google-account", json=data).status_code == 403
+    assert guest_bridge("POST", path(uid, wid=WID + 1), json=data).status_code == 403
+    assert guest_bridge("POST", path(uid, digit="2"), json={**data, "tags": ["Guest-created tag"]}).status_code == 403
+    assert len(store.list("offline_create_receipts")) == 1
+
+    membership = store.list("workspace_users", uid=uid)[0]
+    store.put("workspace_users", {**membership, "active": False})
+    assert guest_bridge("POST", path(uid), json=data).status_code == 403
 
 
 def test_guest_invitation_revocation_during_acceptance_is_atomic(client, admin, store, guest_bridge, monkeypatch):

@@ -1,7 +1,7 @@
 // The timer bar: description with autocomplete, project/tags, start/stop, manual mode.
 import { descriptionAutocomplete } from './description-autocomplete.js';
 import { h, icon, toastError, toast, debounce } from './ui.js';
-import { state, on } from './state.js';
+import { state, on, taskById } from './state.js';
 import { startTimer, stopTimer, updateEntry, createEntry, entriesList, latestStopMs, entryFields } from './data.js';
 import { secondsOf, startMs, suggestDescriptions, triggerToken, validateRange } from './entries.js';
 import { openProjectPicker, openTagPicker, projectChip, clockInput, clockToMs, msToClockText, msToDay } from './components.js';
@@ -71,32 +71,57 @@ export function createTimerBar({ getDate = () => dayKey(Date.now(), state.tz), o
   function createRunningRow(entry) {
     const input = h('input.input.tb-running-name', { type: 'text', value: entry.description || '',
       placeholder: 'Add a description', 'aria-label': 'Running timer description' });
+    let picked = null;
+    const pick = h('button.btn.btn-sm.tb-running-pick', { type: 'button', 'aria-haspopup': 'dialog', onclick: () => {
+      row.picker = openProjectPicker(pick, {
+        selectedId: (picked || row.entry).project_id,
+        onPick: (selection) => { picked = selection; renderRow(); pick.focus(); },
+        onClose: () => { row.picker = null; },
+      });
+    } }, 'Project', icon('chevD', 14));
     const save = h('button.btn.btn-sm', { type: 'submit' }, 'Save');
     const edit = h('button.icon-btn', { type: 'button', title: 'Edit running entry', 'aria-label': 'Edit running entry',
       onclick: (event) => openEntryEditor(event.currentTarget, row.entry) }, icon('edit', 16));
     const clock = h('span.tb-clock', { 'aria-label': 'Elapsed time' });
     const stop = h('button.btn.btn-sm.btn-danger', { type: 'button', onclick: () => persist(true) }, icon('stop', 16), 'Stop');
     const project = h('span.tb-running-project');
-    const description = descriptionAutocomplete(input, { entry: () => row.entry,
-      onInput: () => { save.disabled = input.value.trim() === (row.entry.description || ''); } });
+    const description = descriptionAutocomplete(input, { entry: () => row.entry, onInput: updateSave });
     const controls = h('form.tb-running-row', { onsubmit: (event) => { event.preventDefault(); return persist(false); } },
-      description, save, project, edit, clock, stop);
-    const row = { entry, input, save, clock, stop, project, el: h('li', controls) };
+      description, pick, save, project, edit, clock, stop);
+    const row = { entry, input, clock, renderRow, picker: null, el: h('li', controls) };
+    function updateSave() {
+      save.disabled = input.disabled || (!picked && input.value.trim() === (row.entry.description || ''));
+    }
+    function renderRow() {
+      if (picked && picked.project_id === (row.entry.project_id ?? null) && picked.task_id === (row.entry.task_id ?? null)) {
+        picked = null;
+      }
+      const current = picked || row.entry;
+      const task = taskById(current.task_id);
+      project.replaceChildren();
+      if (current.project_id) project.append(projectChip(current));
+      if (task) project.append(h('span.small.muted', ' / ' + task.name));
+      pick.title = project.textContent || 'Choose project';
+      stop.setAttribute('aria-label', 'Stop timer: ' + (row.entry.description || 'Untitled timer'));
+      updateSave();
+    }
     async function persist(stopping) {
       if (input.disabled) return;
       const stopAt = Date.now();
-      input.disabled = edit.disabled = stop.disabled = save.disabled = true;
+      input.disabled = pick.disabled = edit.disabled = stop.disabled = save.disabled = true;
       try {
         const description = input.value.trim();
-        if (description !== (row.entry.description || '')) {
-          await updateEntry(row.entry.id, { description });
+        const changes = { ...picked };
+        if (description !== (row.entry.description || '')) changes.description = description;
+        if (Object.keys(changes).length) {
+          await updateEntry(row.entry.id, changes);
           input.value = description;
         }
         if (stopping) await stopTimer(stopAt, row.entry.id);
       } catch (error) { toastError(error); }
       finally {
-        input.disabled = edit.disabled = stop.disabled = false;
-        save.disabled = input.value.trim() === (row.entry.description || '');
+        input.disabled = pick.disabled = edit.disabled = stop.disabled = false;
+        updateSave();
       }
     }
     return row;
@@ -107,16 +132,18 @@ export function createTimerBar({ getDate = () => dayKey(Date.now(), state.tz), o
     runningPanel.hidden = !state.running.length;
     const ids = new Set(state.running.map((entry) => entry.id));
     for (const [id, row] of rows) {
-      if (!ids.has(id)) { row.el.remove(); rows.delete(id); }
+      if (!ids.has(id)) {
+        row.picker?.close();
+        row.el.remove();
+        rows.delete(id);
+      }
     }
     state.running.forEach((entry, index) => {
       const row = rows.get(entry.id) || createRunningRow(entry);
       rows.set(entry.id, row);
       if (row.input.value === (row.entry.description || '')) row.input.value = entry.description || '';
       row.entry = entry;
-      row.save.disabled = row.input.disabled || row.input.value.trim() === (entry.description || '');
-      row.stop.setAttribute('aria-label', 'Stop timer: ' + (entry.description || 'Untitled timer'));
-      row.project.replaceChildren(...(entry.project_id ? [projectChip(entry)] : []));
+      row.renderRow();
       if (runningRows.children[index] !== row.el) runningRows.insertBefore(row.el, runningRows.children[index] || null);
     });
     tick();
@@ -287,6 +314,10 @@ export function createTimerBar({ getDate = () => dayKey(Date.now(), state.tz), o
     toggleManual() { setManual(!manual); },
     openManual(key) { setManual(true, key); },
     startFavorite(f) { return startTimer(entryFields(f)); },
-    destroy() { clearInterval(timer); offs.forEach((f) => f()); },
+    destroy() {
+      clearInterval(timer);
+      offs.forEach((f) => f());
+      for (const row of rows.values()) row.picker?.close();
+    },
   };
 }

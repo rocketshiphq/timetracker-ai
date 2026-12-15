@@ -297,7 +297,7 @@ async function main() {
   check('offline: UI shows the running timer and a queued marker', await ev(`document.getElementById('list').textContent.includes('Offline task') && document.getElementById('list').textContent.includes('queued')`));
   await shot('windows-offline.png');
   // edit an existing entry while offline (description) ...
-  await ev(`window.tt.state().then(s => { const e = s.entries.find(x => x.description === 'Shared entry'); return window.tt.updateEntry(e.id, { description: 'Shared entry (edited offline)' }); })`);
+  await ev(`window.tt.state().then(s => { const e = s.entries.find(x => x.description === 'Shared entry'); return window.tt.updateEntry(s.accountGeneration, e.id, { description: 'Shared entry (edited offline)' }); })`);
   // ... while someone else changes its project on the server
   await api('PUT', `/api/v9/workspaces/${wid}/time_entries/${shared.id}`, { workspace_id: wid, project_id: projects[1].id });
   const offlineId = await ev('window.tt.state().then(s => s.entries.find(e => e.description === "Offline task" && !e.stop).id)');

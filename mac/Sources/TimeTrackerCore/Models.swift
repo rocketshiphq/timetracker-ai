@@ -219,6 +219,23 @@ public struct TTTimeEntry: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+/// A desktop entry selected before a dialog or task can yield to a change of account.
+public struct ScopedTimeEntry: Identifiable, Sendable {
+    public let entry: TTTimeEntry
+    public let account: UUID
+    public var id: Int { entry.id }
+
+    public init(entry: TTTimeEntry, account: UUID) {
+        self.entry = entry
+        self.account = account
+    }
+
+    public func belongs(to currentAccount: UUID, userId: Int?, workspaces: Set<Int>) -> Bool {
+        guard let userId else { return false }
+        return account == currentAccount && entry.userId == userId && workspaces.contains(entry.workspaceId)
+    }
+}
+
 /// Payload to create (or start, when `stop == nil`) an entry.
 public struct NewEntry: Codable, Equatable, Sendable {
     public var workspaceId: Int

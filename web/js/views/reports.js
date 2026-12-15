@@ -415,20 +415,22 @@ export async function mount(el, info) {
     const start = clockInput('input.input', { 'aria-label': 'Start time', value: originalClock });
     const duration = h('input.input', { 'aria-label': 'Duration', value: formatDuration(entry.duration) });
     let projectId = entry.project_id, taskId = entry.task_id, tagIds = [...(entry.tag_ids || [])];
-    const project = h('button.btn', { type: 'button', onclick: (e) => openProjectPicker(e.currentTarget, { selectedId: projectId, onPick: (p) => {
-      projectId = p.project_id; taskId = p.task_id; paintPickers();
+    const project = h('button.btn', { type: 'button', 'aria-haspopup': 'dialog', onclick: (e) => openProjectPicker(e.currentTarget, { selectedId: projectId, onPick: (p) => {
+      projectId = p.project_id; taskId = p.task_id; paintPickers(); project.focus();
     } }) });
     const tags = h('button.btn', { type: 'button', onclick: (e) => openTagPicker(e.currentTarget, { selected: tagIds, onChange: (ids) => { tagIds = ids; paintPickers(); } }) });
     function paintPickers() {
-      project.textContent = projectName(projectId) + (taskId ? ` / ${(state.tasks.find((t) => t.id === taskId) || {}).name || 'Task'}` : '');
-      tags.textContent = tagNames(tagIds).join(', ') || 'No tags';
+      const name = projectId ? projectName(projectId) : 'Choose project';
+      const task = taskId ? ` / ${(state.tasks.find((t) => t.id === taskId) || {}).name || 'Task'}` : '';
+      project.replaceChildren(h('span', name + task), icon('chevD', 14));
+      tags.replaceChildren(h('span', tagNames(tagIds).join(', ') || 'No tags'), icon('chevD', 14));
     }
     paintPickers();
     const field = (label, input) => h('label.field', h('span.label', label), input);
     formDialog({ title: 'Edit time entry',
       body: h('div.stack', field('Description', description),
         h('div.form-grid', field(`Date (${state.tz})`, date), field('Start time', start), field('Duration (h:mm:ss)', duration)),
-        h('div.row', project, tags),
+        h('div.form-grid.compact.rp-entry-pickers', field('Project', project), field('Tags', tags)),
         h('p.hint', 'Edits use the actual entry duration, including seconds. Report rounding does not change the stored time.')),
       onSubmit: async () => {
         const seconds = parseDuration(duration.value);

@@ -30,6 +30,11 @@ class Element {
     }));
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  closest(selector) {
+    if (selector === 'dialog[open]' && this.tag === 'dialog' && this.open) return this;
+    if (selector === '.popover' && this.classList.contains('popover')) return this;
+    return this.parent?.closest(selector) || null;
+  }
   getBoundingClientRect() { return { left: 0, right: 100, bottom: 30, top: 0 }; }
   focus() {} select() {} showModal() { this.open = true; } close() { this.open = false; }
   remove() { if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this); }
@@ -169,6 +174,31 @@ test('Detailed selection submits bulk edits and editor fetches unrounded duratio
   cleanup();
 }));
 
+
+test('A member can assign a project inside the Detailed edit dialog without changing recorded time', async () => surface(async ({ state, mount, entry, row, requests }) => {
+  state.admin = false;
+  entry.project_id = row.project_id = null;
+  entry.task_id = row.task_id = null;
+  const root = new Element('main');
+  const cleanup = await mount(root, info('detailed')); await settle();
+  click(button(root, 'Edit')); await settle();
+  const dialog = document.body.querySelector('dialog');
+  const project = button(dialog, 'Choose project');
+  assert.equal(project.parent.querySelector('.label').textContent, 'Project');
+  click(project);
+  // The browser makes any picker outside the modal inert.
+  const search = control(dialog, 'Search projects');
+  assert.ok(search);
+  dialog.handlers.keydown({ key: 'Enter', target: search, defaultPrevented: true });
+  click(button(dialog, 'Billable project'));
+  assert.equal(requests.some((r) => r.method === 'PUT'), false);
+  assert.equal(project.textContent, 'Billable project');
+  click(button(dialog, 'Save')); await settle();
+  const writes = requests.filter((r) => r.method === 'PUT');
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0].body, { project_id: 4, _billable_on_assignment: true, _base: { project_id: null } });
+  cleanup();
+}));
 
 test('Individual and bulk report edits request the project billing default on first assignment', async () => surface(async ({ mount, requests }) => {
   const root = new Element('main');

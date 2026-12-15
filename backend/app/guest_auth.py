@@ -119,7 +119,7 @@ def _allow(request: Request, wid: int) -> bool:
     if method == "GET" and re.fullmatch(r"/api/v9/me/time_entries/\d+", path):
         return True
     entries = f"/api/v9/workspaces/{wid}/time_entries"
-    if path == entries and method == "POST":
+    if method == "POST" and path in {entries, f"/api/v9/workspaces/{wid}/offline-replay/v1"}:
         return True
     if method in {"PUT", "DELETE"} and re.fullmatch(entries + r"/\d+", path):
         return True
@@ -150,11 +150,11 @@ def _accept(store: Store, email: str, subject: str, candidate: tuple[dict, dict 
     ])
 
 
-def guest_user(request: Request, store: Store, actor: dict) -> dict:
+def guest_user(request: Request, store: Store, actor: dict, *, allow_provisioning: bool = True) -> dict:
     email, subject = _identity(actor)
     invalid = ApiError(403, "A current invitation for this email is required")
     record, invitation = _registration(store, email)
-    if not record:
+    if not record and allow_provisioning:
         candidate = _pending(store, email)
         if not candidate or not _allow(request, _workspace(candidate[0], email)):
             raise invalid
