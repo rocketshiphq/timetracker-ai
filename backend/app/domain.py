@@ -343,6 +343,7 @@ def assert_unlocked(store: Store, ws: dict, user_id: int, *start_tss: int) -> No
 # ----------------------------------------------------------------------------- time entries
 TE_FIELDS = ("description", "project_id", "task_id", "billable", "tag_ids", "tags", "start", "stop", "duration",
              "created_with", "duronly", "user_id", "shared_with_user_ids", "start_date")
+PROJECT_REQUIRED_MESSAGE = "Not recorded. Choose a project and try again."
 
 
 def running_entries(store: Store, user_id: int) -> list[dict]:
@@ -426,7 +427,9 @@ def _prepare_time_entry(store: Store, wid: int, actor: dict, body: dict, source:
         raise ApiError(400, "start is required")
     start = parse_dt(body["start"])
     project = _validate_project(store, wid, actor, body.get("project_id"))
-    recipients = _share_recipients(store, wid, uid, body.get("project_id"), body.get("shared_with_user_ids") or [])
+    if project is None:
+        raise ApiError(400, PROJECT_REQUIRED_MESSAGE)
+    recipients = _share_recipients(store, wid, uid, project["id"], body.get("shared_with_user_ids") or [])
     duration = body.get("duration")
     stop = parse_dt(body["stop"]) if body.get("stop") else None
     running = (duration is not None and int(duration) < 0) or (duration is None and stop is None)
@@ -444,13 +447,13 @@ def _prepare_time_entry(store: Store, wid: int, actor: dict, body: dict, source:
     assert_unlocked(store, ws, uid, ts(start))
     billable = body.get("billable")
     if billable is None:
-        billable = bool(project.get("billable")) if project else False
-    if project and ws.get("projects_enforce_billable") and project.get("billable"):
+        billable = bool(project.get("billable"))
+    if ws.get("projects_enforce_billable") and project.get("billable"):
         billable = True
     t = now()
     te = {
         "id": store.next_id(), "workspace_id": wid, "user_id": uid,
-        "project_id": project["id"] if project else None, "task_id": body.get("task_id"),
+        "project_id": project["id"], "task_id": body.get("task_id"),
         "description": (body.get("description") or "").strip(), "billable": bool(billable),
         "tag_ids": _resolve_tags(store, wid, actor, body, [], new_tags=new_tags),
         "start_ts": ts(start), "stop_ts": stop_ts,
@@ -595,6 +598,8 @@ def assert_required_fields(ws: dict, te: dict) -> None:
 def share_entry(store: Store, wid: int, actor: dict, te: dict, user_ids: list) -> list[dict]:
     """Share a time entry with teammates: each gets a pending invitation to add a copy to their own time."""
     te = get_entry(store, wid, actor, te["id"])
+    if not te.get("project_id"):
+        raise ApiError(400, "Assign a project to this entry before sharing it.")
     recipients = _share_recipients(store, wid, te["user_id"], te.get("project_id"), user_ids)
     return _create_share_invitations(store, wid, actor, te, recipients)
 
@@ -643,6 +648,8 @@ def respond_entry_invitation(store: Store, actor: dict, inv_id: int, accept: boo
     if accept:
         if not src:
             raise ApiError(404, "Time entry not found")
+        if not src.get("project_id"):
+            raise ApiError(400, "Not recorded. Ask the sender to assign a project, then accept again.")
         body = {"start": iso(from_ts(src["start_ts"])), "description": src.get("description"),
                 "project_id": src.get("project_id"), "task_id": src.get("task_id"), "billable": src.get("billable"),
                 "tag_ids": src.get("tag_ids"), "created_with": "shared"}
@@ -724,6 +731,8 @@ def update_time_entry(store: Store, wid: int, actor: dict, te_id: int, body: dic
     before = dict(te)
     before.pop("_merge", None)
     assert_unlocked(store, ws, te["user_id"], te["start_ts"])
+    if te.get("project_id") and "project_id" in body and body["project_id"] is None:
+        raise ApiError(400, PROJECT_REQUIRED_MESSAGE)
     validate_references(store, wid, actor, {**te, **body})
     if "user_id" in body and body["user_id"] and int(body["user_id"]) != te["user_id"]:
         te["user_id"] = _target_user(store, wid, actor, body, te["user_id"])

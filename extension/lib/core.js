@@ -234,6 +234,16 @@ export function uniqueRecentDescriptions(entries, limit = 30) {
   return [...seen.values()];
 }
 
+export function filterPickerProjects(projects, query, workspaceId, allowWorkspaceChange = false) {
+  const text = query.trim().toLowerCase();
+  const active = projects.filter((project) => project.active !== false && !project.template);
+  const inWorkspace = workspaceId == null ? active
+    : active.filter((project) => String(project.workspace_id) === String(workspaceId));
+  const options = allowWorkspaceChange && !inWorkspace.length
+    ? active.filter((project) => project.workspace_id != null) : inWorkspace;
+  return options.filter((project) => project.name.toLowerCase().includes(text));
+}
+
 export function filterSuggestions(entries, query, limit = 6) {
   const q = String(query || '').trim().toLowerCase();
   if (!q) return [];

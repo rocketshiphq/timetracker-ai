@@ -112,7 +112,7 @@ async function refreshPinnedReports() {
 
 function renderSync() {
   const el = document.getElementById('sync');
-  const s = syncState({ online: state.online, pending: state.pending, syncing: state.syncing });
+  const s = syncState({ online: state.online, pending: state.pending, syncing: state.syncing, pendingProject: state.pendingProject });
   el.textContent = s.label;
   el.dataset.state = s.key;
 }

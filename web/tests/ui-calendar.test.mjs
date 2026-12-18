@@ -23,7 +23,7 @@ class Element {
       toggle: (name, enabled) => enabled ? this.classes.add(name) : this.classes.delete(name),
     };
   }
-  append(...children) { this.children.push(...children); }
+  append(...children) { children.forEach((child) => { child.parent = this; }); this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
   setAttribute(name, value) { this.attrs[name] = String(value); }
   removeAttribute(name) { delete this.attrs[name]; }
@@ -61,10 +61,15 @@ async function withCalendar(t, run, showEvents = false) {
     createElement: () => new Element(),
     createElementNS: () => new Element(),
     createTextNode: (text) => new Element(text),
+    body: new Element(),
+    addEventListener() {},
+    removeEventListener() {},
   };
+  globalThis.window = { innerWidth: 1024, innerHeight: 768, addEventListener() {}, removeEventListener() {} };
   t.after(() => {
     delete globalThis.Node;
     delete globalThis.document;
+    delete globalThis.window;
   });
   const { state } = await import('../js/state.js');
   const { cache, refreshCurrent } = await import('../js/data.js');
@@ -277,15 +282,27 @@ test('Play, describe, start another timer and stop the chosen older timer', asyn
     const path = url.split('?')[0];
     const data = body && JSON.parse(body);
     writes.push([method, path, data?.description]);
-    if (method === 'POST') return Response.json(entry(nextId++, null, data.start, null, { description: data.description, workspace_id: 1, user_id: 9 }));
+    if (method === 'POST') return Response.json(entry(nextId++, data.project_id, data.start, null, { description: data.description, workspace_id: 1, user_id: 9 }));
     if (method === 'PUT') return Response.json({ ...cache.get(1), description: data.description });
     return Response.json({ ...cache.get(1), stop: new Date().toISOString(), duration: 1 });
   });
   const bar = createTimerBar();
   const runningInputs = () => bar.el.querySelectorAll('.tb-running-name');
   const submit = (form) => form.listeners.submit({ preventDefault() {} });
+  const chooseProject = () => {
+    const chip = bar.el.querySelector('.tb-slot').querySelector('.proj-chip');
+    chip.listeners.click({ currentTarget: chip });
+    document.body.querySelector('.picker-row').listeners.click();
+  };
   try {
     const form = bar.el.querySelector('.timerbar');
+    bar.el.querySelector('.tb-desc').value = 'First draft';
+    await submit(form);
+    assert.match(bar.el.querySelector('.tb-err').textContent, /Not recorded/);
+    assert.equal(bar.el.querySelector('.tb-desc').value, 'First draft');
+    assert.deepEqual(writes, []);
+    chooseProject();
+    bar.el.querySelector('.tb-desc').value = '';
     await submit(form);
     const [first] = runningInputs();
     assert.equal(form.hidden, true);
@@ -302,6 +319,7 @@ test('Play, describe, start another timer and stop the chosen older timer', asyn
 
     bar.el.querySelector('.tb-new').listeners.click();
     assert.equal(form.hidden, false);
+    chooseProject();
     bar.el.querySelector('.tb-desc').value = 'Newer';
     await submit(form);
     assert.deepEqual(runningInputs().map((input) => input.value), ['Newer', 'Planning']);
@@ -312,7 +330,7 @@ test('Play, describe, start another timer and stop the chosen older timer', asyn
     await olderStop.listeners.click();
     const entries = '/api/v9/workspaces/1/time_entries';
     assert.deepEqual(writes, [
-      ['POST', entries, ''], ['PUT', entries + '/1', 'Planning'], ['POST', entries, 'Newer'],
+      ['POST', '/api/v9/workspaces/1/offline-replay/v1', ''], ['PUT', entries + '/1', 'Planning'], ['POST', '/api/v9/workspaces/1/offline-replay/v1', 'Newer'],
       ['PUT', entries + '/1', 'Final description'], ['PATCH', entries + '/1/stop', undefined],
     ]);
     assert.deepEqual(runningInputs().map((input) => input.value), ['Newer']);
@@ -401,6 +419,52 @@ test('zoom scales a short entry, hour lines and scroll position together', async
   out.listeners.click();
   assert.equal(container.querySelector('.cal-block').style.height, '16px');
   assert.equal(container.querySelector('.cal-scroll').scrollTop, 420);
+}));
+
+test('duplicating an unassigned historical entry prompts first and preserves the original', async (t) => withCalendar(t, async ({ cache, state }) => {
+  const { duplicateWithProject } = await import('../js/editors.js');
+  const previous = { wid: state.wid, user: state.user };
+  Object.assign(state, { wid: 42, user: { id: 9 } });
+  Element.prototype.showModal = function () { this.open = true; };
+  Element.prototype.close = function () { this.open = false; };
+  t.after(() => { delete Element.prototype.showModal; delete Element.prototype.close; Object.assign(state, previous); });
+  const historical = entry(70, null, '2026-11-17T09:00:00Z', '2026-11-17T09:45:00Z', { workspace_id: 42 });
+  cache.set(70, historical);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+    const { project_id } = JSON.parse(body);
+    calls.push([url.split('?')[0], project_id]);
+    return Response.json({ ...historical, id: 71, project_id });
+  });
+  const cancelled = duplicateWithProject(historical);
+  document.body.querySelector('.btn-ghost').listeners.click();
+  assert.equal(await cancelled, null);
+  const confirmed = duplicateWithProject(historical);
+  assert.deepEqual(calls, []);
+  document.body.querySelector('.input').value = '2';
+  document.body.querySelector('.btn-primary').listeners.click();
+  assert.equal((await confirmed).project_id, 2);
+  assert.deepEqual(calls, [['/tt/v1/workspaces/42/time_entries/70/duplicate', 2]]);
+  assert.equal(cache.get(70).project_id, null);
+
+  // The viewed entry may belong to another workspace than the selected one.
+  state.wid = 43;
+  globalThis.fetch = async (url, { method, body }) => {
+    if (method === 'GET') return Response.json([
+      { id: 8, workspace_id: 43, name: 'Other project' },
+      { id: 9, workspace_id: 42, name: 'Original project' },
+    ]);
+    assert.equal(url.split('?')[0], '/tt/v1/workspaces/42/time_entries/70/duplicate');
+    return Response.json({ ...historical, id: 72, project_id: JSON.parse(body).project_id });
+  };
+  const foreign = duplicateWithProject(historical);
+  await new Promise((resolve) => setImmediate(resolve));
+  const select = document.body.querySelector('.input');
+  assert.match(select.textContent, /Original project/);
+  assert.doesNotMatch(select.textContent, /Other project/);
+  select.value = '9';
+  document.body.querySelector('.btn-primary').listeners.click();
+  assert.equal((await foreign).project_id, 9);
 }));
 
 test('clicking a calendar split uses the selected minute on the visible day and preserves running status', async (t) => withCalendar(t, async ({ container, cache, refreshCurrent, state, selectDays }) => {

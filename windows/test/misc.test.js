@@ -84,6 +84,8 @@ test('ApiClient: sends _base on PUT, maps 403 to unauthorized, network errors to
   await assert.rejects(mk(ok('Incorrect username and/or password', 403)).session(), (e) => e.isUnauthorized);
   await assert.rejects(mk(new Error('fetch failed')).session(), (e) => e.isTransient);
   await assert.rejects(mk(ok('bad', 400)).session(), (e) => !e.isTransient && e.status === 400);
+  await assert.rejects(mk(ok({ detail: 'Not recorded. Choose a project and try again.' }, 400)).session(),
+    { message: 'Server error 400: Not recorded. Choose a project and try again.' });
   await mk(ok({ id: 2 })).createEntry({ workspace_id: 7, description: 'd', start: '2026-10-22T09:00:00Z', stop: null });
   assert.equal(JSON.parse(seen.at(-1).init.body).duration, -1);
 });

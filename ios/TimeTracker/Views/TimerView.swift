@@ -3,7 +3,6 @@ import TimeTrackerCore
 
 struct TimerView: View {
     @EnvironmentObject var model: AppModel
-    @State private var draft = EntryDraft()
     @State private var showProjects = false
     @State private var showTags = false
     @State private var editing: TTTimeEntry?
@@ -15,7 +14,7 @@ struct TimerView: View {
                 VStack(spacing: 16) {
                     SyncBanner()
                     TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                        if let r = model.running { runningCard(r, now: ctx.date) } else { startCard }
+                        if let r = model.running, !model.choosingTimerProject { runningCard(r, now: ctx.date) } else { startCard }
                     }
                     todayCard
                     if !model.favorites.isEmpty { favoritesRow }
@@ -26,8 +25,8 @@ struct TimerView: View {
             .background(Color(.systemGroupedBackground))
             .navigationTitle("Timer")
             .refreshable { await model.refresh() }
-            .sheet(isPresented: $showProjects) { ProjectPicker(projectId: $draft.projectId) }
-            .sheet(isPresented: $showTags) { TagPicker(tagIds: $draft.tagIds) }
+            .sheet(isPresented: $showProjects) { ProjectPicker(projectId: $model.timerDraft.projectId) }
+            .sheet(isPresented: $showTags) { TagPicker(tagIds: $model.timerDraft.tagIds) }
             .sheet(item: $editing) { e in EntryEditorView(entry: e) }
         }
     }
@@ -36,18 +35,18 @@ struct TimerView: View {
 
     private var startCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            TextField("What are you working on?", text: $draft.description)
+            TextField("What are you working on?", text: $model.timerDraft.description)
                 .font(.title3)
                 .focused($descriptionFocused)
                 .submitLabel(.done)
                 .accessibilityIdentifier("descriptionField")
-            let suggestions = descriptionFocused ? Suggestions.matching(draft.description, in: model.entries) : []
+            let suggestions = descriptionFocused ? Suggestions.matching(model.timerDraft.description, in: model.entries) : []
             if !suggestions.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(suggestions) { s in
                         Button {
-                            draft.description = s.description; draft.projectId = s.projectId
-                            draft.tagIds = s.tagIds; draft.billable = s.billable
+                            model.timerDraft.description = s.description; model.timerDraft.projectId = s.projectId
+                            model.timerDraft.tagIds = s.tagIds; model.timerDraft.billable = s.billable
                             descriptionFocused = false
                         } label: {
                             HStack {
@@ -64,34 +63,40 @@ struct TimerView: View {
             }
             HStack(spacing: 10) {
                 Button { showProjects = true } label: {
-                    ProjectLabel(project: model.project(draft.projectId))
+                    ProjectLabel(project: model.project(model.timerDraft.projectId))
                         .padding(.horizontal, 12).padding(.vertical, 8)
                         .background(Color(.tertiarySystemFill), in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("projectButton")
                 Button { showTags = true } label: {
-                    Label(draft.tagIds.isEmpty ? "Tags" : "\(draft.tagIds.count)", systemImage: "tag")
+                    Label(model.timerDraft.tagIds.isEmpty ? "Tags" : "\(model.timerDraft.tagIds.count)", systemImage: "tag")
                         .font(.subheadline)
                         .padding(.horizontal, 12).padding(.vertical, 8)
                         .background(Color(.tertiarySystemFill), in: Capsule())
                 }
                 .buttonStyle(.plain)
-                Button { draft.billable.toggle() } label: {
-                    Image(systemName: draft.billable ? "dollarsign.circle.fill" : "dollarsign.circle")
+                Button { model.timerDraft.billable.toggle() } label: {
+                    Image(systemName: model.timerDraft.billable ? "dollarsign.circle.fill" : "dollarsign.circle")
                         .font(.title3)
-                        .foregroundStyle(draft.billable ? .green : .secondary)
+                        .foregroundStyle(model.timerDraft.billable ? .green : .secondary)
                         .padding(6)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Billable")
-                .accessibilityValue(draft.billable ? "On" : "Off")
+                .accessibilityValue(model.timerDraft.billable ? "On" : "Off")
                 Spacer()
             }
             Button {
                 descriptionFocused = false
-                model.startTimer(draft)
-                draft = EntryDraft()
+                guard model.startTimer(model.timerDraft) != nil else {
+                    if model.choosingTimerProject,
+                       !model.recordingProjects(in: model.workspaceId).contains(where: { $0.id == model.timerDraft.projectId }) {
+                        showProjects = true
+                    }
+                    return
+                }
+                model.timerDraft = EntryDraft()
             } label: {
                 Label("Start", systemImage: "play.fill").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
             }
@@ -99,6 +104,9 @@ struct TimerView: View {
             .tint(Color.brand)
             .accessibilityIdentifier("startButton")
             .disabled(model.workspaceId == nil)
+            if model.choosingTimerProject && model.running != nil {
+                Button("Back to running timer") { model.choosingTimerProject = false }
+            }
         }
         .padding()
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))

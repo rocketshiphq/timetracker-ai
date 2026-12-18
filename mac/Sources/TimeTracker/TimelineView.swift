@@ -120,10 +120,14 @@ struct TimelineWindowView: View {
                     .popover(isPresented: $showProjects) { ProjectPicker(store: store, selected: projectId) { projectId = $0; showProjects = false } }
                 Button("Create time entry") {
                     if let ws = store.workspaceId {
-                        store.createEntry(NewEntry(workspaceId: ws, description: description, projectId: projectId, billable: true, start: span.start, stop: min(span.end, Date())))
+                        guard store.createEntry(NewEntry(workspaceId: ws, description: description, projectId: projectId, billable: true, start: span.start, stop: min(span.end, Date()))) != nil else {
+                            message = TrackerStore.projectRequiredMessage
+                            return
+                        }
                         message = "Entry created."; selection = []
                     }
                 }.buttonStyle(.borderedProminent)
+                if let message { Text(message).foregroundStyle(.red) }
             } else {
                 Text(message ?? "Select one or more rows to turn that span into a time entry.").foregroundStyle(.secondary)
             }

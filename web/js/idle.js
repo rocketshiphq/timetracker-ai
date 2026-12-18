@@ -14,11 +14,15 @@ export function idleStart({ lastInputMs, nowMs, idleMinutes }) {
  * entry: running entry (start ms), idleStartMs, nowMs. Returns an array of steps interpreted by the app:
  *   {op:'stop', at}, {op:'start_copy', at}, {op:'create_entry', start, stop}, {op:'split', at}
  */
-export function planIdleChoice(choice, { idleStartMs, nowMs }) {
+export function planIdleChoice(choice, { idleStartMs, nowMs, needsProject = false }) {
   switch (choice) {
     case 'keep': return [];
     case 'discard': return [{ op: 'stop', at: idleStartMs }];
-    case 'discard_continue': return [{ op: 'stop', at: idleStartMs }, { op: 'start_copy', at: nowMs }];
+    case 'discard_continue': return [
+      ...(needsProject ? [{ op: 'assign_project' }] : []),
+      { op: 'stop', at: idleStartMs },
+      { op: 'start_copy', at: nowMs },
+    ];
     case 'add_entry': return [{ op: 'split', at: idleStartMs }, { op: 'stop', at: nowMs, target: 'second' }];
     default: return [];
   }

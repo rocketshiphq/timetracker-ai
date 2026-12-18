@@ -133,9 +133,12 @@ class PomodoroService {
     this.onChange(this.snapshot());
   }
 
-  begin() {
+  begin(projectId) {
     this.configure();
     const running = this.controller.running;
+    const active = running.length === 1 ? running[0] : null;
+    this.projectId = active?.project_id || projectId || this.controller.state.entries.find((entry) => entry.stop)?.project_id;
+    if (!active && !this.projectId) throw new Error('Not recorded. Choose a project and try again.');
     this.phaseTimer = Promise.resolve(running.length === 1 ? running[0].id : null);
     this._run(this.machine.start(this.now(), running.length === 1));
     this.onChange(this.snapshot());
@@ -156,11 +159,14 @@ class PomodoroService {
           break;
         }
         case Effect.START_BREAK_ENTRY:
-          this.phaseTimer = this.controller.startTimer({ description: 'Break' }).catch(() => null);
+          if (this.projectId) this.phaseTimer = this.controller.startTimer({ description: 'Break', project_id: this.projectId, billable: false }).catch(() => null);
           break;
         case Effect.START_FOCUS_ENTRY: {
-          const recent = this.controller.state.entries.find((entry) => entry.stop);
-          this.phaseTimer = (recent ? this.controller.continueEntry(recent.id) : this.controller.startTimer()).catch(() => null);
+          const recent = this.controller.state.entries.find((entry) => entry.stop && entry.project_id === this.projectId);
+          if (this.projectId) {
+            this.phaseTimer = (recent ? this.controller.continueEntry(recent.id)
+              : this.controller.startTimer({ description: 'Focus', project_id: this.projectId })).catch(() => null);
+          }
           break;
         }
         default: break;

@@ -18,9 +18,13 @@ final class FakeServer: HTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
     private(set) var calls: [Call] = []
     var online = true
+    var projectWorkspaceId = 100
     var entries: [[String: Any]] = []
     var nextId = 5000
     var rejectToken = false
+    var offlineReplayAvailable = true
+    var loseNextCreateResponse = false
+    private var createReceipts: [String: (id: Int, body: String)] = [:]
     var reminder: [String: Any] = ["state": "ok"]
 
     func callsMatching(_ method: String, _ prefix: String) -> [Call] {
@@ -45,7 +49,7 @@ final class FakeServer: HTTPTransport, @unchecked Sendable {
             return reply(200, ["user": ["id": 1, "email": "demo@example.com", "fullname": "Demo Member", "default_workspace_id": 100, "beginning_of_week": 1],
                                "workspaces": [["id": 100, "name": "Demo"]], "web_base_url": "https://web.example.com"])
         case ("GET", "/api/v9/me/projects"):
-            return reply(200, [["id": 7, "name": "Website", "color": "#1A9E9E", "client_id": 1, "active": true]])
+            return reply(200, [["id": 7, "workspace_id": projectWorkspaceId, "name": "Website", "color": "#1A9E9E", "client_id": 1, "active": true]])
         case ("GET", "/api/v9/me/clients"): return reply(200, [["id": 1, "name": "Acme"]])
         case ("GET", "/api/v9/me/tags"): return reply(200, [["id": 3, "name": "deep work"]])
         case ("GET", "/api/v9/me/favorites"): return reply(200, [])
@@ -54,13 +58,33 @@ final class FakeServer: HTTPTransport, @unchecked Sendable {
         case ("GET", "/api/v9/me/time_entries/current"):
             return reply(200, entries.first { $0["stop"] == nil || $0["stop"] is NSNull } ?? NSNull())
         case ("GET", "/api/v9/me/time_entries"): return reply(200, entries)
-        case ("POST", _) where path.hasSuffix("/time_entries"):
+        case ("POST", _) where path.hasSuffix("/time_entries") || path.hasSuffix("/offline-replay/v1"):
+            let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let offlineId = query.first(where: { $0.name == "offline_id" })?.value
+            if path.hasSuffix("/offline-replay/v1") {
+                guard offlineReplayAvailable else { return reply(404, "Not Found") }
+                guard query.contains(URLQueryItem(name: "expected_user_id", value: "1")),
+                      query.contains(URLQueryItem(name: "operation", value: "create")),
+                      let offlineId else { return reply(400, "A scoped create needs its account and operation ID.") }
+                if let receipt = createReceipts[offlineId], let existing = entries.first(where: { ($0["id"] as? Int) == receipt.id }) {
+                    guard bodyText == receipt.body else { return reply(409, "A retry changed its offline create body.") }
+                    return reply(200, existing)
+                }
+            }
+            guard let projectId = body["project_id"] as? Int, projectId > 0 else {
+                return reply(400, TimerActions.projectRequiredMessage)
+            }
             nextId += 1
             // Starting a timer stops the running one at the new start.
             for i in entries.indices where entries[i]["stop"] == nil { entries[i]["stop"] = body["start"]; entries[i]["duration"] = 1 }
-            var e = body; e["id"] = nextId; e["workspace_id"] = 100
+            var e = body; e["id"] = nextId; e["workspace_id"] = 100; e["user_id"] = 1
             if body["stop"] == nil { e.removeValue(forKey: "stop") }
             entries.append(e)
+            if let offlineId { createReceipts[offlineId] = (nextId, bodyText) }
+            if loseNextCreateResponse {
+                loseNextCreateResponse = false
+                throw APIError.network("Response was lost")
+            }
             return reply(200, e)
         case ("PUT", _) where path.contains("/time_entries/"):
             let id = Int(path.split(separator: "/").last!)!

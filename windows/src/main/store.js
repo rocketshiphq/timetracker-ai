@@ -43,7 +43,9 @@ class Store {
 
   hasLegacyQueue() {
     const queue = this._read('queue.json');
-    return Array.isArray(queue?.items) && queue.items.length > 0;
+    if (Array.isArray(queue?.items) && queue.items.length > 0) return true;
+    try { return fs.readdirSync(this.dir).some((name) => name.startsWith('queue.json.held-')); }
+    catch { return false; }
   }
   loadQueue(account) {
     try {

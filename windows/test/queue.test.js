@@ -3,6 +3,21 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { OfflineQueue, ApiError, buildBase, effectivePatch } = require('../src/core/queue');
 
+test('a legacy create without submission metadata is retained without contacting the server', async () => {
+  const saved = { nextTempId: -2, idMap: {}, items: [
+    { id: 'legacy', op: { type: 'create', tempId: -1, entry: { workspace_id: 7, description: 'Existing time' } } },
+  ] };
+  let disk = structuredClone(saved);
+  const queue = new OfflineQueue({ load: () => disk, save: (value) => { disk = structuredClone(value); } });
+  queue.enqueue({ type: 'stop', workspaceId: 7, id: -1, at: '2026-10-22T10:00:00Z' });
+  const beforeReplay = structuredClone(disk);
+  const result = await queue.replay({ create: () => assert.fail('create could already have reached the old server') });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.remaining, 2);
+  assert.deepEqual(queue.items[0], saved.items[0]);
+  assert.deepEqual(disk, beforeReplay);
+});
+
 const E = (o = {}) => ({ workspace_id: 7, description: 'x', project_id: null, task_id: null, tag_ids: [], billable: false, start: '2026-10-22T09:00:00Z', stop: null, ...o });
 
 function fakeExec(script = {}) {
@@ -179,4 +194,132 @@ test('buildBase records server values for only the patched fields', () => {
 
 test('effectivePatch drops unchanged fields', () => {
   assert.deepEqual(effectivePatch({ description: 'a', billable: true, tag_ids: [1] }, { description: 'a', billable: false, tag_ids: [1] }), { billable: false });
+});
+
+test('assigning a project after relaunch repairs a definitively rejected create and keeps later edits', async () => {
+  let disk;
+  const persistence = { load: () => structuredClone(disk), save: (snapshot) => { disk = structuredClone(snapshot); } };
+  const q = new OfflineQueue(persistence);
+  const t = q.allocateTempId();
+  q.enqueue({ type: 'create', tempId: t, entry: E() });
+  const operation = q.headId;
+  const rejected = await q.replay({ create: async () => {
+    throw new ApiError('http', 'Server error 400: Not recorded. Choose a project and try again.', 400);
+  } });
+  assert.equal(rejected.status, 'failed');
+  assert.equal(q.items[0].submitted, true);
+  // A queue saved by the prior client recorded the formatted error without a separate flag.
+  delete disk.items[0].createValidationRejected;
+
+  const relaunched = new OfflineQueue(persistence);
+  relaunched.enqueue({ type: 'stop', id: t, workspaceId: 7, at: '2026-10-22T10:00:00Z' });
+  relaunched.enqueue({ type: 'update', id: t, workspaceId: 7, patch: { project_id: 3, description: 'edited' }, base: {} });
+  const ex = fakeExec();
+  const create = ex.create;
+  ex.create = async (entry, operationId) => {
+    assert.equal(operationId, operation);
+    assert.deepEqual(entry, E({ project_id: 3, description: 'edited' }));
+    assert.deepEqual(disk.items[0].op.entry, entry);
+    return create(entry, operationId);
+  };
+  assert.deepEqual(await relaunched.replay(ex), { status: 'synced', sent: 3, remaining: 0 });
+  assert.deepEqual(ex.calls.slice(1), [
+    ['stop', 1000, '2026-10-22T10:00:00Z'],
+    ['update', 1000, { project_id: 3, description: 'edited' }, {}],
+  ]);
+});
+
+test('a project assignment queued after an uncertain submission replays the original payload first', async () => {
+  const q = new OfflineQueue();
+  const t = q.allocateTempId();
+  q.enqueue({ type: 'create', tempId: t, entry: E() });
+  const operation = q.headId;
+  const attempts = [];
+  const ex = {
+    create: async (entry, id) => {
+      attempts.push([structuredClone(entry), id]);
+      if (attempts.length === 1) throw new ApiError('network', 'Response was lost');
+      if (entry.project_id === null) {
+        throw new ApiError('http', 'Server error 400: Not recorded. Choose a project and try again.', 400);
+      }
+      return { id: 1000, ...entry };
+    },
+    update: async (workspace, id, patch) => assert.deepEqual([workspace, id, patch], [7, 1000, { project_id: 3 }]),
+  };
+  assert.equal((await q.replay(ex)).status, 'offline');
+  q.enqueue({ type: 'update', id: t, workspaceId: 7, patch: { project_id: 3 }, base: {} });
+  assert.equal((await q.replay(ex)).status, 'synced');
+  assert.deepEqual(attempts, [[E(), operation], [E(), operation], [E({ project_id: 3 }), operation]]);
+});
+
+test('repair of a rejected completed create includes the required fields from the project assignment', async () => {
+  const q = new OfflineQueue();
+  const t = q.allocateTempId();
+  const entry = E({ description: '', stop: '2026-10-22T10:00:00Z' });
+  q.enqueue({ type: 'create', tempId: t, entry });
+  const operation = q.headId;
+  const ex = fakeExec({ create: async (draft) => {
+    if (!draft.project_id) {
+      throw new ApiError('http', 'Server error 400: Not recorded. Choose a project and try again.', 400);
+    }
+    if (!draft.description || !draft.tag_ids.length) {
+      throw new ApiError('http', 'Server error 400: Fill out the required fields: Description, Tags', 400);
+    }
+  } });
+  assert.equal((await q.replay(ex)).status, 'failed');
+
+  const patch = { project_id: 3, description: 'Report', tag_ids: [5] };
+  q.enqueue({ type: 'update', id: t, workspaceId: 7, patch, base: {} });
+  const create = ex.create;
+  ex.create = async (draft, operationId) => {
+    assert.equal(operationId, operation);
+    return create(draft);
+  };
+  assert.deepEqual(await q.replay(ex), { status: 'synced', sent: 2, remaining: 0 });
+  assert.deepEqual(ex.calls.slice(1), [
+    ['create', { ...entry, ...patch }],
+    ['update', 1000, patch, {}],
+  ]);
+});
+
+test('separate project and description edits repair a rejected create in either order', async () => {
+  for (const projectFirst of [false, true]) {
+    const q = new OfflineQueue();
+    const t = q.allocateTempId();
+    const entry = E({ description: '', stop: '2026-10-22T10:00:00Z' });
+    q.enqueue({ type: 'create', tempId: t, entry });
+    const operation = q.headId;
+    const ex = fakeExec({ create: async (draft) => {
+      if (!draft.project_id) {
+        throw new ApiError('http', 'Server error 400: Not recorded. Choose a project and try again.', 400);
+      }
+      if (!draft.description) {
+        throw new ApiError('http', 'Server error 400: Fill out the required fields: Description', 400);
+      }
+    } });
+    const create = ex.create;
+    ex.create = async (draft, operationId) => {
+      assert.equal(operationId, operation);
+      return create(draft);
+    };
+    assert.equal((await q.replay(ex)).status, 'failed');
+
+    const update = (patch) => q.enqueue({ type: 'update', id: t, workspaceId: 7, patch, base: {} });
+    const assignProject = { project_id: 3 };
+    const addDescription = { description: 'Report' };
+    update(projectFirst ? assignProject : addDescription);
+    if (projectFirst) {
+      const result = await q.replay(ex);
+      assert.equal(result.status, 'failed');
+      assert.match(result.message, /Fill out the required fields: Description/);
+      assert.equal(ex.calls.length, 2);
+    }
+    update(projectFirst ? addDescription : assignProject);
+    assert.deepEqual(await q.replay(ex), { status: 'synced', sent: 2, remaining: 0 });
+    assert.deepEqual(ex.calls.slice(-2), [
+      ['create', { ...entry, ...assignProject, ...addDescription }],
+      ['update', 1000, { ...assignProject, ...addDescription }, {}],
+    ]);
+    assert.equal(q.resolve(t), 1000);
+  }
 });

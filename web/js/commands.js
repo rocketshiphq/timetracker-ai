@@ -3,6 +3,7 @@ import { state } from './state.js';
 import { startTimer, stopTimer, entriesList, entryFields } from './data.js';
 import { confirmDialog, toastError, toast } from './ui.js';
 import { isRunning, startMs } from './entries.js';
+import { chooseRecordingProject } from './components.js';
 
 /** Start a timer with the given fields, honouring the running_entry_warning preference. */
 export async function startWith(fields) {
@@ -11,7 +12,8 @@ export async function startWith(fields) {
       const ok = await confirmDialog('A timer is already running. Start another timer?', { confirmLabel: 'Start timer' });
       if (!ok) return null;
     }
-    return await startTimer(fields);
+    const project_id = fields.project_id || await chooseRecordingProject('Start timer');
+    return project_id ? await startTimer({ ...fields, project_id }) : null;
   } catch (e) { toastError(e); return null; }
 }
 export const continueEntry = (e) => startWith(entryFields(e));

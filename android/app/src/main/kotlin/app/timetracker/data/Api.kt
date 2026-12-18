@@ -31,6 +31,8 @@ import java.time.Instant
 import java.util.concurrent.TimeUnit
 
 class ApiException(val kind: Kind, val status: Int = 0, message: String) : Exception(message) {
+    val projectRequiredBeforeRecording: Boolean
+        get() = kind == Kind.HTTP && status == 400 && super.message == "Not recorded. Choose a project and try again."
     enum class Kind { NETWORK, HTTP, UNAUTHORIZED, DECODING, NOT_CONFIGURED }
 
     /** Worth retrying later (offline, timeouts, 5xx, rate limit). */
@@ -54,6 +56,8 @@ class ApiException(val kind: Kind, val status: Int = 0, message: String) : Excep
         }
 }
 
+data class OfflineCreateReceipt(val expectedUserId: Long, val operationId: String)
+
 /** What the app needs from the network. Implemented by [HttpApi]; faked in tests. */
 interface TimeTrackerApi {
     suspend fun session(): Session
@@ -65,7 +69,7 @@ interface TimeTrackerApi {
     suspend fun savePreferences(prefs: JsonObject): JsonObject
     suspend fun currentEntry(): TimeEntry?
     suspend fun entries(from: Instant, to: Instant): List<TimeEntry>
-    suspend fun createEntry(n: NewEntry): TimeEntry
+    suspend fun createEntry(n: NewEntry, receipt: OfflineCreateReceipt? = null): TimeEntry
     suspend fun stopEntry(workspaceId: Long, id: Long, at: Instant): TimeEntry
     suspend fun updateEntry(workspaceId: Long, id: Long, patch: EntryPatch, base: JsonObject? = null): TimeEntry
     suspend fun deleteEntry(workspaceId: Long, id: Long)
@@ -175,7 +179,7 @@ class HttpApi(
         perform(request("GET", "/api/v9/me/time_entries", listOf("start_date" to TTDate.format(from), "end_date" to TTDate.format(to)))),
     )
 
-    override suspend fun createEntry(n: NewEntry): TimeEntry {
+    override suspend fun createEntry(n: NewEntry, receipt: OfflineCreateReceipt?): TimeEntry {
         val body = buildJsonObject {
             put("workspace_id", n.workspaceId)
             put("description", n.description)
@@ -190,7 +194,21 @@ class HttpApi(
             n.taskId?.let { put("task_id", it) }
             if (n.tagIds.isNotEmpty()) put("tag_ids", JsonArray(n.tagIds.map { JsonPrimitive(it) }))
         }
-        return decode(perform(request("POST", "/api/v9/workspaces/${n.workspaceId}/time_entries", body = body)))
+        val workspacePath = "/api/v9/workspaces/${n.workspaceId}"
+        if (receipt == null) return decode(perform(request("POST", "$workspacePath/time_entries", body = body)))
+        val query = listOf(
+            "expected_user_id" to receipt.expectedUserId.toString(),
+            "operation" to "create",
+            "offline_id" to receipt.operationId,
+        )
+        return try {
+            decode(perform(request("POST", "$workspacePath/offline-replay/v1", query, body)))
+        } catch (error: ApiException) {
+            if (error.status == 404 || error.status == 405) {
+                throw ApiException(ApiException.Kind.HTTP, error.status, "Time is saved on this device. The server must support offline sync before it can be sent.")
+            }
+            throw error
+        }
     }
 
     override suspend fun stopEntry(workspaceId: Long, id: Long, at: Instant): TimeEntry =

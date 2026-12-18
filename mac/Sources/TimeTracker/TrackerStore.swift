@@ -26,6 +26,10 @@ struct DraftEntry {
 
 @MainActor
 final class TrackerStore: ObservableObject {
+    static let projectRequiredMessage = "Not recorded. Choose a project and try again."
+    @Published var timerDraft = DraftEntry()
+    @Published var timerProjectRequired = false
+    var showTimerDraft: (() -> Void)?
     @Published private(set) var user: TTUser?
     @Published private(set) var workspaceId: Int?
     @Published private(set) var entries: [TTTimeEntry] = []
@@ -439,6 +443,15 @@ final class TrackerStore: ObservableObject {
 
     // MARK: actions (optimistic local change + queued remote change)
 
+    func canRecord(in project: TTProject, workspaceId: Int?) -> Bool {
+        project.active != false && (project.workspaceId == nil || project.workspaceId == workspaceId)
+    }
+
+    private func acceptsProject(_ id: Int?, workspaceId: Int) -> Bool {
+        guard let id, id > 0, let project = project(id) else { return false }
+        return canRecord(in: project, workspaceId: workspaceId)
+    }
+
     /// Creates an entry locally with a temp id and queues it. Returns the temp id.
     @discardableResult
     func createEntry(_ n: NewEntry, sync: Bool = true) -> Int? {
@@ -446,6 +459,7 @@ final class TrackerStore: ObservableObject {
             syncState = .failed("Connect once to confirm your workspace before recording offline.")
             return nil
         }
+        guard acceptsProject(n.projectId, workspaceId: n.workspaceId) else { return nil }
         let temp = queue.allocateTempId()
         guard saveChange(.create(tempId: temp, entry: n)) else { return nil }
         let local = TTTimeEntry(id: temp, workspaceId: n.workspaceId, projectId: n.projectId, taskId: n.taskId, billable: n.billable,
@@ -466,11 +480,19 @@ final class TrackerStore: ObservableObject {
         }
         var d = draft
         if d.projectId == nil, let p = settings.data.defaultProjectId, projects.contains(where: { $0.id == p }) { d.projectId = p }
+        guard acceptsProject(d.projectId, workspaceId: ws) else {
+            timerDraft = d
+            timerProjectRequired = true
+            showTimerDraft?()
+            return nil
+        }
+        timerProjectRequired = false
         return createEntry(NewEntry(workspaceId: ws, description: d.description, projectId: d.projectId, tagIds: d.tagIds,
                                     billable: billable, start: start))
     }
 
-    func startFrom(_ e: TTTimeEntry) {
+    @discardableResult
+    func startFrom(_ e: TTTimeEntry) -> Int? {
         startTimer(DraftEntry(description: e.description, projectId: e.projectId, tagIds: e.tagIds))
     }
 
@@ -478,7 +500,8 @@ final class TrackerStore: ObservableObject {
         startTimer(DraftEntry(description: f.description ?? "", projectId: f.projectId, tagIds: f.tagIds ?? []))
     }
 
-    func continueLatest() { if let e = latestStopped { startFrom(e) } }
+    @discardableResult
+    func continueLatest() -> Int? { latestStopped.flatMap { startFrom($0) } }
 
     func activeTimer(id: Int) -> TTTimeEntry? {
         let resolved = queue.resolve(id)
@@ -531,6 +554,7 @@ final class TrackerStore: ObservableObject {
         if patch.isEmpty { return true }
         guard let i = entries.firstIndex(where: { $0.id == id }) else { return false }
         let e = entries[i]
+        guard e.projectId == nil || !patch.clearProject else { return false }
         // Record what the server last had for the fields we send, so replay can merge per field.
         let withBase = id > 0 ? patch.recordingBase(from: serverSeen[id] ?? e) : patch
         guard saveChange(.update(id: id, workspaceId: e.workspaceId, patch: withBase)) else { return false }
@@ -563,13 +587,32 @@ final class TrackerStore: ObservableObject {
 
     /// Apply the result of an idle decision (see `IdleResolver`).
     func apply(plan: [PlannedOperation]) {
+        guard !plan.isEmpty, accountDirectory != nil else { return }
+        var changes: [QueuedOperation] = []
         for op in plan {
             switch op {
-            case .stop(let id, let at): if let e = entries.first(where: { $0.id == id }) { stopLocal(e, at: at) }
-            case .delete(let id): delete(id)
-            case .create(let n): createEntry(n)
+            case .create(let entry):
+                guard workspaceIDs.contains(entry.workspaceId),
+                      acceptsProject(entry.projectId, workspaceId: entry.workspaceId) else {
+                    Notifier.shared.post(title: "Timer still running", body: "Assign an active project before changing idle time.")
+                    return
+                }
+                changes.append(.create(tempId: queue.allocateTempId(), entry: entry))
+            case .stop(let id, let at):
+                guard let entry = activeTimer(id: id), workspaceIDs.contains(entry.workspaceId) else { return }
+                changes.append(.stop(id: entry.id, workspaceId: entry.workspaceId, at: at))
+            case .delete(let id):
+                guard let entry = activeTimer(id: id), workspaceIDs.contains(entry.workspaceId) else { return }
+                changes.append(.delete(id: entry.id, workspaceId: entry.workspaceId))
             }
         }
+        guard queue.enqueue(changes) else {
+            syncState = .failed("The idle time changes were not saved on this Mac.")
+            return
+        }
+        restorePendingEntries()
+        entriesChanged()
+        scheduleFlush()
     }
 
     // MARK: queries for the UI
@@ -667,6 +710,7 @@ final class TrackerStore: ObservableObject {
 
     /// Creates a completed entry (manual entry form). Returns a message on a server refusal, leaving the form open.
     func createChecked(_ n: NewEntry) async -> String? {
+        guard acceptsProject(n.projectId, workspaceId: n.workspaceId) else { return Self.projectRequiredMessage }
         if case .failed(let reason) = syncState, queue.lastError != nil {
             return "Resolve the pending change before recording this entry. \(reason)"
         }
@@ -716,6 +760,7 @@ final class TrackerStore: ObservableObject {
         guard canChange(ScopedTimeEntry(entry: e, account: account)), observed.map(owns) ?? true else {
             return "This entry is not in the connected account."
         }
+        guard e.projectId == nil || !patch.clearProject else { return Self.projectRequiredMessage }
         if let observed, let cached, cached.start != observed.start || cached.stop != observed.stop {
             return "The entry’s times changed while you were editing. Try again."
         }
@@ -821,6 +866,8 @@ final class TrackerStore: ObservableObject {
     private func resetAccount() {
         accountDirectory = nil
         accountGeneration = UUID()
+        timerDraft = DraftEntry()
+        timerProjectRequired = false
         workspaceIDs = []
         queue = OfflineQueue(); pendingCount = 0
         lastSince = nil; lastWindow = nil; serverSeen = [:]

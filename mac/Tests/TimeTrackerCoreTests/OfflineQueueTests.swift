@@ -106,6 +106,99 @@ final class OfflineQueueTests: XCTestCase {
         XCTAssertEqual(q.resolve(b), 9002)
     }
 
+    func testSharedQueuesKeepBothReservationsAndAStopWrittenDuringReplay() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("tt-shared-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("queue.json")
+        let app = OfflineQueue(fileURL: url, shared: true)
+        let widget = OfflineQueue(fileURL: url, shared: true)
+        let first = try XCTUnwrap(app.reserveTempId())
+        let second = try XCTUnwrap(widget.reserveTempId())
+        XCTAssertNotEqual(first, second)
+        let now = date("2026-10-22T08:00:00Z")
+        XCTAssertTrue(app.saveOperations([.create(tempId: first, entry: NewEntry(workspaceId: 100, description: "App", start: now))]))
+        XCTAssertTrue(widget.saveOperations([.create(tempId: second, entry: NewEntry(workspaceId: 100, description: "Widget", start: now))]))
+        XCTAssertEqual(app.count, 2)
+
+        let executor = FakeExecutor()
+        executor.onCreate = { entry in
+            if entry.description == "App" {
+                XCTAssertNil(entry.stop)
+                XCTAssertTrue(widget.saveOperations([.stop(id: first, workspaceId: 100, at: now.addingTimeInterval(60))]))
+            }
+        }
+        let outcome = await app.replay(using: executor)
+        XCTAssertEqual(outcome, .synced(sent: 3))
+        XCTAssertEqual(executor.log, ["create App", "create Widget", "stop 9001"])
+        XCTAssertEqual(widget.resolve(first), 9001)
+        let alreadyReplayed = await widget.replay(using: executor)
+        XCTAssertEqual(alreadyReplayed, .empty)
+    }
+
+    func testSharedCreateWithAnUnwrittenAcknowledgementIsNeverResent() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("tt-checkpoint-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("queue.json")
+        let saved = folder.appendingPathComponent("before-checkpoint.json")
+        let queue = OfflineQueue(fileURL: url, shared: true)
+        let tempId = try XCTUnwrap(queue.reserveTempId())
+        XCTAssertTrue(queue.saveOperations([.create(tempId: tempId, entry: NewEntry(workspaceId: 100, description: "Once", start: Date()))]))
+        let executor = FakeExecutor()
+        executor.onCreate = { _ in
+            do {
+                try FileManager.default.moveItem(at: url, to: saved)
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            } catch {
+                XCTFail("Could not simulate the checkpoint failure: \(error)")
+            }
+        }
+        guard case .failed = await queue.replay(using: executor) else { return XCTFail("checkpoint should fail") }
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.moveItem(at: saved, to: url)
+
+        let otherProcess = OfflineQueue(fileURL: url, shared: true)
+        guard case .failed = await otherProcess.replay(using: executor) else { return XCTFail("create outcome is unknown to this process") }
+        let recovered = await queue.replay(using: executor)
+        XCTAssertEqual(recovered, .synced(sent: 1))
+        XCTAssertEqual(executor.log, ["create Once"])
+        XCTAssertEqual(otherProcess.resolve(tempId), 9001)
+    }
+
+    func testSharedTimerCommandPreventsAConcurrentConnectionChange() async {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("tt-command-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("queue.json")
+        let widget = OfflineQueue(fileURL: url, shared: true)
+        let app = OfflineQueue(fileURL: url, shared: true)
+        let switchedDuring = await widget.withTimerCommand {
+            app.changeConnection(keepingQueue: false) { XCTFail("credentials changed during a widget action"); return true }
+        }
+        XCTAssertEqual(switchedDuring, false)
+        XCTAssertTrue(app.changeConnection(keepingQueue: false) { true })
+    }
+
+    func testSharedCreateWithoutSubmissionMetadataCannotBeRetriedWithANewReceipt() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("tt-legacy-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("queue.json")
+        let item = QueueItem(op: .create(tempId: -1, entry: NewEntry(workspaceId: 100, description: "Legacy", start: Date())))
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        let items = try JSONSerialization.jsonObject(with: encoder.encode([item]))
+        let rawQueue = try JSONSerialization.data(withJSONObject: ["items": items, "idMap": [:], "nextTempId": -2])
+        try rawQueue.write(to: url)
+        let queue = OfflineQueue(fileURL: url, shared: true)
+        let api = APIClient(baseURL: URL(string: "https://x.test")!, token: "test-token", transport: MockTransport { _ in
+            XCTFail("A legacy create may already have reached the server.")
+            return (500, Data())
+        })
+        guard case .failed = await queue.replay(using: APIQueueExecutor(client: api, replayUserId: 1)) else {
+            return XCTFail("The create must remain pending for review.")
+        }
+        XCTAssertEqual(try Data(contentsOf: url), rawQueue)
+    }
+
     func testDeleteOfUnsentCreateRemovesEverything() {
         let q = OfflineQueue()
         let a = start(q, "A")
@@ -142,6 +235,25 @@ final class OfflineQueueTests: XCTestCase {
         let ex = FakeExecutor(); ex.notFoundOnDelete = true
         let out = await q.replay(using: ex)
         XCTAssertEqual(out, .synced(sent: 1))
+    }
+
+    func testReplacingTimerCommitsBothOperationsOrNeither() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("tt-batch-\(UUID().uuidString)/queue.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let now = date("2026-10-22T09:00:00Z")
+        let queue = OfflineQueue(fileURL: url)
+        let next = NewEntry(workspaceId: 100, description: "New", projectId: 3, start: now)
+        let batch: [QueuedOperation] = [.stop(id: 15, workspaceId: 100, at: now),
+                                        .create(tempId: queue.allocateTempId(), entry: next)]
+        XCTAssertTrue(queue.enqueue(batch, now: now))
+        XCTAssertEqual(OfflineQueue(fileURL: url).pending.map(\.op), batch)
+
+        let corrupt = Data("invalid queue".utf8)
+        try corrupt.write(to: url)
+        let unavailable = OfflineQueue(fileURL: url)
+        XCTAssertFalse(unavailable.enqueue(batch, now: now))
+        XCTAssertTrue(unavailable.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: url), corrupt)
     }
 
     func testPersistenceRoundTrip() async throws {
@@ -207,6 +319,159 @@ final class OfflineQueueTests: XCTestCase {
         XCTAssertTrue(transport.calls[0].query?.contains("expected_user_id=7") ?? false)
         XCTAssertEqual(transport.calls[0].body, transport.calls[1].body)
         XCTAssertEqual(relaunched.resolve(tempId), 9001)
+    }
+
+    func testProjectAssignmentRepairsRejectedCreateAfterRelaunch() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("tt-queue-\(UUID().uuidString)/queue.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let queue = OfflineQueue(fileURL: url)
+        let tempId = start(queue, "Keep this time")
+        let operation = try XCTUnwrap(queue.pending.first?.id)
+        let transport = MockTransport { _ in
+            (400, try JSONEncoder().encode("Not recorded. Choose a project and try again."))
+        }
+        let client = APIClient(baseURL: URL(string: "https://example.test")!, token: "test", transport: transport)
+        let executor = APIQueueExecutor(client: client, replayUserId: 7)
+        let rejected = await queue.replay(using: executor)
+        guard case .failed(_, 1) = rejected else { return XCTFail("Expected project rejection: \(rejected)") }
+
+        let relaunched = OfflineQueue(fileURL: url)
+        let stop = date("2026-10-22T09:00:00Z")
+        XCTAssertTrue(relaunched.enqueue(.stop(id: tempId, workspaceId: 100, at: stop)))
+        XCTAssertTrue(relaunched.enqueue(.update(id: tempId, workspaceId: 100, patch: EntryPatch(
+            description: "Edited", projectId: 3
+        ))))
+        XCTAssertEqual(relaunched.count, 3)
+        let recorded = TTTimeEntry(id: 9001, workspaceId: 100, projectId: 3, start: date("2026-10-22T08:00:00Z"),
+                                   description: "Edited", userId: 7)
+        transport.handler = { request in
+            if request.httpMethod == "POST" {
+                let checkpoint = OfflineQueue(fileURL: url)
+                XCTAssertEqual(checkpoint.pending.first?.id, operation)
+                XCTAssertTrue(checkpoint.pending.first?.createSubmitted == true)
+                let data = try XCTUnwrap(request.httpBody)
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                XCTAssertEqual(body["project_id"] as? Int, 3)
+                XCTAssertEqual(body["description"] as? String, "Edited")
+            }
+            return (200, try JSONEncoder().encode(recorded))
+        }
+        let synced = await relaunched.replay(using: executor, workspaces: [100])
+        XCTAssertEqual(synced, .synced(sent: 3))
+        XCTAssertEqual(transport.calls.map(\.method), ["POST", "POST", "PUT", "PUT"])
+        XCTAssertEqual(transport.calls[0].query, transport.calls[1].query)
+        XCTAssertEqual(transport.calls.suffix(2).map(\.path), Array(repeating: "/api/v9/workspaces/100/time_entries/9001", count: 2))
+        XCTAssertEqual(relaunched.resolve(tempId), 9001)
+    }
+
+    func testRejectedCompletedCreateIncludesRequiredFieldsFromProjectAssignment() async throws {
+        let queue = OfflineQueue()
+        let tempId = queue.allocateTempId()
+        let start = date("2026-10-22T08:00:00Z")
+        let stop = date("2026-10-22T09:00:00Z")
+        queue.enqueue(.create(tempId: tempId, entry: NewEntry(workspaceId: 100, start: start, stop: stop)))
+
+        let transport = MockTransport { request in
+            let data = try XCTUnwrap(request.httpBody)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            guard body["project_id"] as? Int == 3 else {
+                return (400, try JSONEncoder().encode("Not recorded. Choose a project and try again."))
+            }
+            guard body["description"] as? String == "Report", body["tag_ids"] as? [Int] == [5] else {
+                return (400, try JSONEncoder().encode("Fill out the required fields: Description, Tags"))
+            }
+            let recorded = TTTimeEntry(id: 9001, workspaceId: 100, projectId: 3, start: start, stop: stop,
+                                       description: "Report", tagIds: [5], userId: 7)
+            return (200, try JSONEncoder().encode(recorded))
+        }
+        let client = APIClient(baseURL: URL(string: "https://example.test")!, token: "test", transport: transport)
+        let executor = APIQueueExecutor(client: client, replayUserId: 7)
+        let rejected = await queue.replay(using: executor)
+        guard case .failed(_, 1) = rejected else { return XCTFail("Expected project rejection: \(rejected)") }
+
+        queue.enqueue(.update(id: tempId, workspaceId: 100, patch: EntryPatch(
+            description: "Report", projectId: 3, tagIds: [5]
+        )))
+        let synced = await queue.replay(using: executor)
+        XCTAssertEqual(synced, .synced(sent: 2))
+        XCTAssertEqual(transport.calls.map(\.method), ["POST", "POST", "PUT"])
+        XCTAssertEqual(transport.calls[0].query, transport.calls[1].query)
+        XCTAssertEqual(queue.resolve(tempId), 9001)
+    }
+
+    func testSeparateProjectAndDescriptionEditsRepairRejectedCreateInEitherOrder() async throws {
+        for projectFirst in [false, true] {
+            let queue = OfflineQueue()
+            let tempId = queue.allocateTempId()
+            let start = date("2026-10-22T08:00:00Z")
+            let stop = date("2026-10-22T09:00:00Z")
+            queue.enqueue(.create(tempId: tempId, entry: NewEntry(workspaceId: 100, start: start, stop: stop)))
+
+            let transport = MockTransport { request in
+                let data = try XCTUnwrap(request.httpBody)
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                if request.httpMethod == "POST" {
+                    guard body["project_id"] as? Int == 3 else {
+                        return (400, try JSONEncoder().encode("Not recorded. Choose a project and try again."))
+                    }
+                    guard body["description"] as? String == "Report" else {
+                        return (400, try JSONEncoder().encode("Fill out the required fields: Description"))
+                    }
+                } else {
+                    XCTAssertEqual(body["description"] as? String ?? "Report", "Report")
+                    XCTAssertEqual(body["project_id"] as? Int ?? 3, 3)
+                }
+                let recorded = TTTimeEntry(id: 9001, workspaceId: 100, projectId: 3, start: start, stop: stop,
+                                           description: "Report", userId: 7)
+                return (200, try JSONEncoder().encode(recorded))
+            }
+            let client = APIClient(baseURL: URL(string: "https://example.test")!, token: "test", transport: transport)
+            let executor = APIQueueExecutor(client: client, replayUserId: 7)
+            let rejected = await queue.replay(using: executor)
+            guard case .failed(_, 1) = rejected else { return XCTFail("Expected project rejection: \(rejected)") }
+
+            let assignProject = QueuedOperation.update(id: tempId, workspaceId: 100, patch: EntryPatch(projectId: 3))
+            let addDescription = QueuedOperation.update(id: tempId, workspaceId: 100, patch: EntryPatch(description: "Report"))
+            queue.enqueue(projectFirst ? assignProject : addDescription)
+            if projectFirst {
+                let rejectedAgain = await queue.replay(using: executor)
+                XCTAssertEqual(rejectedAgain, .failed(message: "Server error 400: Fill out the required fields: Description", remaining: 2))
+                XCTAssertEqual(transport.calls.count, 2)
+            }
+            queue.enqueue(projectFirst ? addDescription : assignProject)
+            let synced = await queue.replay(using: executor)
+            XCTAssertEqual(synced, .synced(sent: 3))
+            XCTAssertEqual(queue.resolve(tempId), 9001)
+            let creates = transport.calls.filter { $0.method == "POST" }
+            XCTAssertEqual(creates.count, projectFirst ? 3 : 2)
+            XCTAssertTrue(creates.allSatisfy { $0.query == creates.first?.query })
+        }
+    }
+
+    func testProjectAssignmentKeepsOriginalPayloadUntilDefinitiveRejection() async throws {
+        let queue = OfflineQueue()
+        let tempId = start(queue, "Historical")
+        let transport = MockTransport { _ in throw APIError.network("Response was lost") }
+        let client = APIClient(baseURL: URL(string: "https://example.test")!, token: "test", transport: transport)
+        let executor = APIQueueExecutor(client: client, replayUserId: 7)
+        let lost = await queue.replay(using: executor)
+        XCTAssertEqual(lost, .offline(remaining: 1))
+
+        XCTAssertTrue(queue.enqueue(.update(id: tempId, workspaceId: 100, patch: EntryPatch(projectId: 3))))
+        let recorded = TTTimeEntry(id: 9001, workspaceId: 100, projectId: 3, start: date("2026-10-22T08:00:00Z"), userId: 7)
+        let originalBody = transport.calls[0].body
+        transport.handler = { request in
+            if request.httpMethod == "POST", request.httpBody == originalBody {
+                return (400, try JSONEncoder().encode("Not recorded. Choose a project and try again."))
+            }
+            return (200, try JSONEncoder().encode(recorded))
+        }
+        let synced = await queue.replay(using: executor)
+        XCTAssertEqual(synced, .synced(sent: 2))
+        XCTAssertEqual(transport.calls.map(\.method), ["POST", "POST", "POST", "PUT"])
+        XCTAssertEqual(transport.calls[0].body, transport.calls[1].body)
+        XCTAssertNotEqual(transport.calls[1].body, transport.calls[2].body)
+        XCTAssertEqual(transport.calls[0].query, transport.calls[2].query)
     }
 
     func testUnreadableQueueIsPreservedWhenAnEntryCannotBeSaved() throws {

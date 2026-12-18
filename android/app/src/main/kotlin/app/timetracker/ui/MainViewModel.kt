@@ -75,22 +75,21 @@ class MainViewModel(
 
     fun suggestions(query: String): List<Suggestion> = Suggestions.forQuery(state.value.entries, query)
 
-    fun start(description: String, projectId: Long?, tagIds: List<Long>, billable: Boolean, start: Instant? = null) {
+    fun start(description: String, projectId: Long?, tagIds: List<Long>, billable: Boolean, start: Instant? = null): Boolean =
         runCatching {
             if (start != null) repo.startTimer(description, projectId, tagIds, billable, start)
             else repo.startTimer(description, projectId, tagIds, billable)
-        }.onFailure { _message.value = it.message }
-    }
+        }.onFailure { _message.value = it.message }.isSuccess
 
     fun stop() { repo.stopTimer() }
     fun continueEntry(e: TimeEntry) { runCatching { repo.continueEntry(e) }.onFailure { _message.value = it.message } }
     fun startFavorite(f: Favorite) { runCatching { repo.startFavorite(f) }.onFailure { _message.value = it.message } }
 
-    fun addManual(desc: String, projectId: Long?, tagIds: List<Long>, billable: Boolean, start: Instant, stop: Instant) {
-        runCatching { repo.addManual(desc, projectId, tagIds, billable, start, stop) }.onFailure { _message.value = it.message }
-    }
+    fun addManual(desc: String, projectId: Long?, tagIds: List<Long>, billable: Boolean, start: Instant, stop: Instant): Boolean =
+        runCatching { repo.addManual(desc, projectId, tagIds, billable, start, stop) }.onFailure { _message.value = it.message }.isSuccess
 
-    fun update(id: Long, patch: EntryPatch) = repo.updateEntry(id, patch)
+    fun update(id: Long, patch: EntryPatch): Boolean =
+        runCatching { repo.updateEntry(id, patch) }.onFailure { _message.value = it.message }.isSuccess
     fun delete(id: Long) = repo.deleteEntry(id)
 
     fun addFavorite(e: TimeEntry) {

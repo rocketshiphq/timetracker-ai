@@ -74,10 +74,10 @@ def test_guest_tracks_own_time_only_and_loses_access_on_offboarding(client, admi
 
     start = iso(now())
     root = f"/api/v9/workspaces/{WID}/time_entries"
-    theirs = client.post(root, headers=admin, json={"start": start}).json()
-    assert guest_bridge("POST", root, json={"start": start, "shared_with_user_ids": [theirs["user_id"]]}).status_code == 403
-    assert guest_bridge("POST", root, json={"start": start, "tags": ["Guest-created tag"]}).status_code == 403
-    ours = guest_bridge("POST", root, json={"description": "Guest timer", "start": start}).json()
+    theirs = client.post(root, headers=admin, json={"project_id": 150000421, "start": start}).json()
+    assert guest_bridge("POST", root, json={"project_id": 150000421, "start": start, "shared_with_user_ids": [theirs["user_id"]]}).status_code == 403
+    assert guest_bridge("POST", root, json={"project_id": 150000421, "start": start, "tags": ["Guest-created tag"]}).status_code == 403
+    ours = guest_bridge("POST", root, json={"project_id": 150000421, "description": "Guest timer", "start": start}).json()
     assert ours["user_id"] == uid
     assert guest_bridge("PATCH", f"{root}/{theirs['id']}/stop").status_code == 403
     assert guest_bridge("PATCH", f"{root}/{ours['id']}/stop").status_code == 200
@@ -95,7 +95,7 @@ def test_guest_acceptance_keeps_existing_profile_and_time(client, admin, member,
     user = auth.user_by_email(store, "member@example.com")
     store.put("users", {**user, "email": EMAIL})
     root = f"/api/v9/workspaces/{WID}/time_entries"
-    existing = client.post(root, headers=member, json={"start": iso(now())}).json()
+    existing = client.post(root, headers=member, json={"project_id": 150000421, "start": iso(now())}).json()
     assert guest_bridge("GET", ELIGIBLE).status_code == 403
     assert invite(client, admin).status_code == 200
     assert guest_bridge("GET", ELIGIBLE).status_code == 200
@@ -111,7 +111,7 @@ def test_guest_replay_requires_an_existing_invitation_registration(client, admin
         offline_id = "tmp-" + digit * 32
         return f"/api/v9/workspaces/{wid}/offline-replay/v1?expected_user_id={uid}&operation=create&offline_id={offline_id}"
 
-    data = {"start": iso(now()), "description": "Guest replay"}
+    data = {"start": iso(now()), "description": "Guest replay", "project_id": 150000409}
     assert guest_bridge("POST", path(123), json=data).status_code == 403
     assert store.get("invitations", invitation_id)["status"] == "pending"
     assert not auth.user_by_email(store, EMAIL)

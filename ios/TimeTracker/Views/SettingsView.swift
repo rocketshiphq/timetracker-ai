@@ -55,7 +55,7 @@ struct SettingsView: View {
             .onChange(of: to) { _, _ in savePrefs() }
             .confirmationDialog("Disconnect this phone?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
                 Button("Disconnect", role: .destructive) { model.disconnect() }
-            } message: { Text("Unsynced changes on this phone will be lost.") }
+            } message: { Text("Time Tracker will keep you connected while this phone has unsynced changes.") }
         }
     }
 

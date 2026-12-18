@@ -54,15 +54,21 @@ async function waitFor(fn, ms = 10000, step = 150) {
 }
 
 async function main() {
+  const installed = arg('installed', null);
+  if (installed !== null && (process.platform !== 'win32' || typeof installed !== 'string' ||
+      !path.isAbsolute(installed) || !/\.exe$/i.test(installed) || !fs.statSync(installed).isFile())) {
+    throw new Error('--installed requires an absolute path to the installed Windows executable on Windows');
+  }
   fs.mkdirSync(SHOTS, { recursive: true });
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'tt-smoke-'));
-  const electron = require('electron');
+  const electron = installed || require('electron');
+  const launchArgs = installed ? [] : [path.join(__dirname, '..')];
   const env = { ...process.env, TT_USER_DATA: userData, TT_TEST_AUTOCONFIRM: '1' };
   if (arg('plaintext', false)) env.TT_DEV_PLAINTEXT_TOKEN = '1';
   const proxy = makeProxy(PROXY_PORT, API);
   await proxy.start();
   const APP_API = `http://127.0.0.1:${PROXY_PORT}`;
-  const child = spawn(electron, [path.join(__dirname, '..'), `--remote-debugging-port=${PORT}`], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(electron, [...launchArgs, `--remote-debugging-port=${PORT}`], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   child.stdout.on('data', (d) => { log += d; }); child.stderr.on('data', (d) => { log += d; });
   const cleanup = () => { try { child.kill(); } catch { /* gone */ } };
@@ -99,6 +105,14 @@ async function main() {
   await cdp('Emulation.setLocaleOverride', { locale: 'en-US' });
   await cdp('Emulation.setDeviceMetricsOverride', { width: 420, height: 720, deviceScaleFactor: 2, mobile: false });
   await ev('document.documentElement.setAttribute("data-theme","light")');
+
+  if (installed) {
+    const build = await ev('window.tt.state().then(({packaged, platform, version}) => ({packaged, platform, version}))');
+    if (!build.packaged || build.platform !== 'win32' || build.version !== require('../package.json').version) {
+      throw new Error('Unexpected installed app: ' + JSON.stringify(build));
+    }
+    console.log('Testing installed Windows app', installed, build.version);
+  }
 
   // --- demo data for today (API) so the list is not empty
   const me = await api('GET', '/tt/v1/session');
@@ -189,6 +203,12 @@ async function main() {
     field.dispatchEvent(new Event('change'));
   })()`);
   const addManual = () => ev(`[...document.querySelectorAll('#formWrap button')].find(b => b.textContent === 'Add entry').click()`);
+  const chooseProject = () => ev(`(() => {
+    const select = document.querySelector('#formWrap select');
+    select.value = select.querySelector('option:not(:disabled)').value;
+    select.dispatchEvent(new Event('change'));
+  })()`);
+  await chooseProject();
   await setTime(0, '24:10');
   await addManual();
   check('manual entry rejects an out-of-range hour', await ev(`
@@ -229,15 +249,15 @@ async function main() {
 
   // --- 6. live update: change on the server shows up in the UI (SSE)
   const liveMarker = `Created elsewhere ${Date.now()}`;
-  const liveEntry = await api('POST', `/api/v9/workspaces/${wid}/time_entries`, { workspace_id: wid, description: liveMarker, start: new Date().toISOString(), duration: -1, created_with: 'smoke-other-client' });
+  // Start five minutes ago so the first live event already has a whole-minute split point.
+  const liveEntry = await api('POST', `/api/v9/workspaces/${wid}/time_entries`, { workspace_id: wid, description: liveMarker, project_id: projects[0].id, start: new Date(Date.now() - 5 * 60000).toISOString(), duration: -1, created_with: 'smoke-other-client' });
   const seen = await waitFor(() => ev(`document.getElementById('list').textContent.includes(${JSON.stringify(liveMarker)})`), 12000);
   check('live update: entry started elsewhere appears without refresh', !!seen);
   const live = await ev('window.tt.state().then(s => s.live)');
   check('live channel is SSE', live === 'sse', live);
   await shot('windows-live-update.png');
-  // Move the fixture start back so there is a whole-minute split point inside the running entry.
-  await api('PUT', `/api/v9/workspaces/${wid}/time_entries/${liveEntry.id}`, { workspace_id: wid, start: new Date(Date.now() - 5 * 60000).toISOString() });
-  await waitFor(() => ev(`window.tt.state().then(s => Date.parse(s.entries.find(e => e.id === ${liveEntry.id}).start) < Date.now() - 240000)`));
+  // Give the timeline room below the running timer and calendar toolbar.
+  await cdp('Emulation.setDeviceMetricsOverride', { width: 420, height: 1100, deviceScaleFactor: 2, mobile: false });
   await click('#calendarToggle');
   // Drive a real pointer drag across an empty stretch, then save the prefilled entry.
   const drag = await ev(`(() => {
@@ -249,13 +269,21 @@ async function main() {
       const y = (at - start) / 3600000 * hour;
       scroll.scrollIntoView({block: 'center'}); scroll.scrollTop = Math.max(0, y - 10);
       const rect = timeline.getBoundingClientRect();
-      return {x: rect.left + rect.width / 2, y: rect.top + y + 0.5, dy: hour / 3};
+      const point = {x: rect.left + rect.width / 2, y: rect.top + y + 0.5, dy: hour / 3};
+      const hit = document.elementFromPoint(point.x, point.y);
+      if (hit && timeline.contains(hit) && !hit.closest('button')) return point;
     }
   })()`);
-  await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: drag.x, y: drag.y, button: 'left', clickCount: 1 });
+  if (!drag) throw new Error('No visible empty calendar slot for pointer drag');
+  // Let Chromium commit the new scroll position before native hit testing.
+  await ev('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
+  await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: drag.x, y: drag.y });
+  await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: drag.x, y: drag.y, button: 'left', buttons: 1, clickCount: 1 });
+  if (!await ev('!!document.querySelector(".calendar-selection")')) throw new Error('Calendar pointer press missed the timeline');
   await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: drag.x, y: drag.y + drag.dy, buttons: 1 });
   await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: drag.x, y: drag.y + drag.dy, button: 'left', clickCount: 1 });
   await type('#formWrap input[type=text]', 'Calendar drag 20m');
+  await chooseProject();
   await ev(`[...document.querySelectorAll('#formWrap button')].find(b => b.textContent === 'Add entry').click()`);
   check('drawing a 20-minute entry saves its exact duration', !!await waitFor(async () => {
     const list = await api('GET', '/api/v9/me/time_entries');
@@ -306,7 +334,9 @@ async function main() {
   const queuedBefore = (await stateOf()).queued;
   check('offline: stop and edit are queued too (create+stop coalesce)', queuedBefore >= 2, `queued=${queuedBefore}`);
   check('offline: nothing reached the server yet', !(await findEntry('Offline task')));
-  const queueOnDisk = JSON.parse(fs.readFileSync(path.join(userData, 'queue.json'), 'utf8'));
+  const account = require('node:crypto').createHash('sha256').update(JSON.stringify([APP_API, me.user.id])).digest('hex');
+  const qfile = path.join(userData, `queue-${account}.json`);
+  const queueOnDisk = JSON.parse(fs.readFileSync(qfile, 'utf8'));
   check('offline: queue persisted to disk with a negative temp id', queueOnDisk.items.some((i) => i.op.type === 'create' && i.op.tempId < 0));
   check('offline: edit recorded _base for replay', queueOnDisk.items.some((i) => i.op.type === 'update' && i.op.base && i.op.base.description === 'Shared entry'));
   await proxy.start();                       // network is back
@@ -323,9 +353,9 @@ async function main() {
   await ev('window.tt.disconnect()');
   await waitFor(() => ev('!document.getElementById("viewLogin").hidden'), 8000);
   const link = `timetracker://connect?token=${encodeURIComponent(TOKEN)}&base=${encodeURIComponent(API)}`;
-  spawn(electron, [path.join(__dirname, '..'), link], { env, stdio: 'ignore' }).unref();
-  check('protocol link connects the running app', !!(await waitFor(() => ev('!document.getElementById("viewMain").hidden'), 20000)));
-  void 0;
+  if (installed) console.log('Confirm the local demo connection in the installed app:', API);
+  spawn(electron, [...launchArgs, link], { env, stdio: 'ignore' }).unref();
+  check('protocol link connects the running app', !!(await waitFor(() => ev('!document.getElementById("viewMain").hidden'), installed ? 90000 : 20000)));
 
   // --- 9. settings
   await click('#btnSettings');
@@ -357,10 +387,9 @@ async function main() {
   check('Timer returns to tracking with focus on its navigation button', await ev('!document.querySelector("#viewMain").hidden && document.activeElement.id === "navTimer"'));
   await click('#btnSettings');
   await ev('window.tt.hide()');
-  spawn(electron, [path.join(__dirname, '..')], { env, stdio: 'ignore' }).unref();
+  spawn(electron, [...launchArgs], { env, stdio: 'ignore' }).unref();
   check('relaunch opens Timer from a hidden Settings window', !!(await waitFor(() => ev('!document.querySelector("#viewMain").hidden && !document.hidden'))));
 
-  const qfile = path.join(userData, 'queue.json');
   check('offline queue file is persisted in userData', fs.existsSync(qfile));
   const cred = path.join(userData, 'credentials.json');
   const credTxt = fs.existsSync(cred) ? fs.readFileSync(cred, 'utf8') : '';

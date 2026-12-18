@@ -2,14 +2,20 @@ import SwiftUI
 
 struct RootView: View {
     @EnvironmentObject var model: AppModel
+    @State private var tab = Tab.timer
+
+    private enum Tab { case timer, entries, week, settings }
 
     var body: some View {
         if model.isConnected {
-            TabView {
-                TimerView().tabItem { Label("Timer", systemImage: "stopwatch") }
-                EntriesView().tabItem { Label("Entries", systemImage: "list.bullet") }
-                WeekView().tabItem { Label("Week", systemImage: "chart.bar") }
-                SettingsView().tabItem { Label("Settings", systemImage: "gearshape") }
+            TabView(selection: $tab) {
+                TimerView().tabItem { Label("Timer", systemImage: "stopwatch") }.tag(Tab.timer)
+                EntriesView().tabItem { Label("Entries", systemImage: "list.bullet") }.tag(Tab.entries)
+                WeekView().tabItem { Label("Week", systemImage: "chart.bar") }.tag(Tab.week)
+                SettingsView().tabItem { Label("Settings", systemImage: "gearshape") }.tag(Tab.settings)
+            }
+            .onChange(of: model.choosingTimerProject) { _, choosing in
+                if choosing { tab = .timer }
             }
             .tint(Color.brand)
             .overlay(alignment: .top) {

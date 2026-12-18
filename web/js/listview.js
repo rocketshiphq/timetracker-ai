@@ -2,14 +2,14 @@
 import { descriptionAutocomplete } from './description-autocomplete.js';
 import { h, icon, iconButton, menu, toast, toastError, popover, confirmDialog, openDialog, emptyState, dot } from './ui.js';
 import { state, on } from './state.js';
-import { cache, entriesInRange, updateEntry, bulkPatch, bulkDelete, duplicateEntry, restoreEntry, deleteEntry, iso } from './data.js';
+import { cache, entriesInRange, updateEntry, bulkPatch, bulkDelete, deleteEntry, iso } from './data.js';
 import { endMs, groupByDay, isRunning, startMs } from './entries.js';
 import { computeOverlaps, overlapIds } from './layout.js';
 import { fmtDur, fmtDurShort, fmtClockMs, fmtDayHeading, fmtDateKey } from './fmt.js';
 import { addDays, startOfDayMs } from './time.js';
 import { parseDuration, formatDuration } from './duration.js';
 import { openProjectPicker, openTagPicker, projectChip } from './components.js';
-import { openEntryEditor, openTimeEditor, deleteWithUndo, splitDialogFor } from './editors.js';
+import { openEntryEditor, openTimeEditor, deleteWithUndo, restoreWithProject, duplicateWithProject, splitDialogFor } from './editors.js';
 import { continueEntry } from './commands.js';
 import { addFavorite } from './favorites.js';
 import { get, post } from './api.js';
@@ -85,13 +85,13 @@ export function createListView(container, getRange, openManual) {
   function bulkBar() {
     const ids = [...selected];
     return h('div.bulk-bar', { role: 'toolbar', 'aria-label': 'Bulk actions' }, h('strong', `${ids.length} selected`),
-      h('button.btn.btn-sm', { type: 'button', onclick: (ev) => openProjectPicker(ev.currentTarget, { onPick: (p) => bulkApply(ids, { project_id: p.project_id }) }) }, icon('folder', 14), 'Project'),
+      h('button.btn.btn-sm', { type: 'button', onclick: (ev) => openProjectPicker(ev.currentTarget, { allowNone: false, onPick: (p) => bulkApply(ids, { project_id: p.project_id }) }) }, icon('folder', 14), 'Project'),
       h('button.btn.btn-sm', { type: 'button', onclick: (ev) => openTagPicker(ev.currentTarget, { selected: [], onChange: (t) => bulkApply(ids, { tag_ids: t }, true) }) }, icon('tag', 14), 'Tags'),
       h('button.btn.btn-sm.btn-danger', { type: 'button', onclick: async () => {
         const ok = await confirmDialog(`Delete ${ids.length} time entries?`, { confirmLabel: 'Delete', danger: true });
         if (!ok) return;
         const olds = await bulkDelete(ids); selected.clear(); render();
-        toast(`${olds.length} entries deleted`, { actionLabel: 'Undo', timeout: 8000, onAction: async () => { for (const o of olds) await restoreEntry(o).catch(toastError); } });
+        toast(`${olds.length} entries deleted`, { actionLabel: 'Undo', timeout: 8000, onAction: async () => { for (const o of olds) await restoreWithProject(o).catch(toastError); } });
       } }, icon('trash', 14), 'Delete'),
       h('span.spacer'), h('button.btn.btn-sm.btn-ghost', { type: 'button', onclick: () => { selected.clear(); render(); } }, 'Clear'));
   }
@@ -145,7 +145,7 @@ export function createListView(container, getRange, openManual) {
     }
     const more = iconButton('more', 'More actions', () => menu(more, [
       { label: 'Edit entry', icon: 'edit', onclick: () => openEntryEditor(more, { ...e }) },
-      { label: 'Duplicate', icon: 'copy', onclick: async () => { try { await duplicateEntry(e.id); toast('Entry duplicated'); render(); } catch (x) { toastError(x); } } },
+      { label: 'Duplicate', icon: 'copy', onclick: async () => { try { if (!await duplicateWithProject(e)) return; toast('Entry duplicated'); render(); } catch (x) { toastError(x); } } },
       !running && { label: 'Split...', icon: 'split', onclick: () => splitDialogFor(e, render) },
       { label: 'Add to favourites', icon: 'star', onclick: () => addFavorite(e) },
       { separator: true },
@@ -155,7 +155,7 @@ export function createListView(container, getRange, openManual) {
       h('input.sel', { type: 'checkbox', 'aria-label': 'Select entry', checked: selected.has(e.id), onchange: (ev) => { ev.target.checked ? selected.add(e.id) : selected.delete(e.id); render(); } }),
       h('div.main', descWrap,
         e._pendingStop && h('span.badge.badge-warn', { title: 'This timer stop will sync when your account reconnects.' }, 'Saved on device'),
-        projectChip(e, { clickable: true, onclick: (ev) => openProjectPicker(ev.currentTarget, { selectedId: e.project_id, onPick: (p) => edit({ project_id: p.project_id, task_id: p.task_id }) }) })),
+        projectChip(e, { clickable: true, onclick: (ev) => openProjectPicker(ev.currentTarget, { selectedId: e.project_id, allowNone: false, onPick: (p) => edit({ project_id: p.project_id, task_id: p.task_id }) }) })),
       tagBtn,
       overlaps ? h('span.warn-icon', { title: 'This entry overlaps with another entry', role: 'img', 'aria-label': 'Overlaps with another entry' }, icon('warn')) : h('span.warn-icon'),
       range, dur,

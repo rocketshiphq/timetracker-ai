@@ -27,7 +27,7 @@ const response = (data) => ({ ok: true, status: 200, headers: new Headers({ 'con
 const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)); };
 const click = (root, label) => { const el = root.all().find((x) => x.tag === 'button' && x.textContent === label); assert.ok(el, `${label} button`); el.handlers.click({ target: el, currentTarget: el }); };
 
-test('mounted admin forms hide hourly rates and preserve stored rates on ordinary edits', async (t) => {
+test('mounted admin forms preserve rate privacy and offer safe invitation drafts', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const keys = ['Node', 'document', 'navigator', 'fetch', 'location', 'localStorage', 'window'];
   const original = Object.fromEntries(keys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -39,6 +39,18 @@ test('mounted admin forms hide hourly rates and preserve stored rates on ordinar
   globalThis.location = { origin: 'http://localhost' };
   globalThis.localStorage = { getItem: () => null, setItem() {} };
   const writes = [];
+  const pending = [
+    'guest+tag@example.com',
+    'gate?keeper&desk@example.org',
+    'one@example.com,two@example.com',
+    'guest@example.com?bcc=other.example',
+    'guest%0D%0ABcc@example.com',
+    'guest@example.com\r\n',
+    'guest\n@example.com',
+    'guest@example\n.com',
+    'guest@-example.com',
+    'guest..tag@example.com',
+  ].map((email, id) => ({ email, id: id + 1 }));
   let accountActive = true;
   const project = { id: 2, name: 'Budgeted project', estimated_hours: 8 };
   let finishStaleActuals, staleSignal;
@@ -47,6 +59,7 @@ test('mounted admin forms hide hourly rates and preserve stored rates on ordinar
     if (opts.method !== 'GET') {
       const body = JSON.parse(opts.body || '{}');
       writes.push({ url, body });
+      if (url === '/api/v9/organizations/2/invitations') return response({ data: body.emails });
       if (url.endsWith('/workspace_users/22') && body.reactivate === true) accountActive = true;
       return response({ name: 'Test', default_currency: 'USD' });
     }
@@ -54,7 +67,8 @@ test('mounted admin forms hide hourly rates and preserve stored rates on ordinar
     if (url.endsWith('/project_users?project_ids=2') || url.endsWith('/projects/2/tasks')) return response([]);
     if (url.endsWith('/projects/2/dashboard')) return response({ tracked_hours: 0, estimated_hours: null, by_user: [], by_task: [], by_week: [] });
     if (url.endsWith('/projects/2')) return response({ id: 2, name: 'Project', client_id: null, billable: true, rate: 100 });
-    if (url.endsWith('/groups') || url.endsWith('/invitations') || url.startsWith('/api/v9/me/') || url.endsWith('/users')) return response([]);
+    if (url.endsWith('/invitations')) return response(pending);
+    if (url.endsWith('/groups') || url.startsWith('/api/v9/me/') || url.endsWith('/users')) return response([]);
     if (url.endsWith('/projects?active=both&per_page=500')) return response([project]);
     if (url.includes('/projects?') && new URL(url, 'http://localhost').searchParams.get('with_actual') === 'true') {
       if (++actualsCalls === 1) return new Promise((_, reject) => {
@@ -75,8 +89,32 @@ test('mounted admin forms hide hourly rates and preserve stored rates on ordinar
     const members = await import('../js/admin/members.js');
     const projects = await import('../js/admin/projects.js');
     const workspace = await import('../js/admin/workspace.js');
-    Object.assign(state, { wid: 1, user: { id: 10 }, session: { workspaces: [{ id: 1, organization_id: 2 }] }, clients: [], projects: [], members: [] });
+    const signInBase = 'https://time.example.com/portal&teams';
+    Object.assign(state, { wid: 1, user: { id: 10 }, session: { web_base_url: signInBase, workspaces: [{ id: 1, organization_id: 2 }] }, clients: [], projects: [], members: [] });
     const m = new Element('main'); await members.mount(m); await settle();
+    assert.match(m.textContent, /Recording an invitation does not send an email/);
+    const drafts = m.all().filter((node) => String(node.attrs.href).startsWith('mailto:'));
+    assert.deepEqual(drafts.map((node) => [node.tag, node.textContent, node.attrs['aria-label']]), [
+      ['a', 'Draft email', 'Draft email for guest+tag@example.com'],
+      ['a', 'Draft email', 'Draft email for gate?keeper&desk@example.org'],
+    ]);
+    assert.deepEqual(drafts.map((node) => new URL(node.attrs.href).pathname), [
+      'guest%2Btag@example.com', 'gate%3Fkeeper%26desk@example.org',
+    ]);
+    for (const [index, node] of drafts.entries()) {
+      const { searchParams } = new URL(node.attrs.href);
+      assert.deepEqual([...searchParams.keys()], ['subject', 'body']);
+      assert.equal(searchParams.get('subject'), 'Your TimeTracker invitation');
+      assert.equal(searchParams.get('body'),
+        `Hi [First name],\r\n\r\nYou’re invited to TimeTracker. Open the link below and sign in with ${pending[index].email}.\r\n\r\n${signInBase}/app/`);
+    }
+    assert.deepEqual(writes, []);
+    m.all().find((node) => node.tag === 'textarea').value = 'new@example.com';
+    click(m, 'Record invitations'); await settle();
+    assert.deepEqual(writes, [{
+      url: '/api/v9/organizations/2/invitations',
+      body: { emails: ['new@example.com'], workspaces: [{ workspace_id: 1, admin: false }] },
+    }]);
     assert.doesNotMatch(m.textContent, /Billable rate|Labour cost/);
     click(m, 'Edit'); await settle();
     assert.doesNotMatch(body.textContent, /Billable rate|Labour cost/);

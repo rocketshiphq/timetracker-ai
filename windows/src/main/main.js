@@ -128,6 +128,31 @@ function showMain(view) {
   }
 }
 
+function composeTimer(entry) {
+  showMain('main');
+  if (!entry) return;
+  const contents = mainWin.webContents;
+  const generation = controller.state.accountGeneration;
+  const send = () => {
+    if (generation === controller.state.accountGeneration) {
+      contents.send('timer:draft', { description: entry.description, tag_ids: entry.tag_ids });
+    }
+  };
+  if (contents.isLoadingMainFrame()) contents.once('did-finish-load', send);
+  else send();
+}
+
+function continueOrCompose(entry) {
+  if (entry?.project_id) return controller.continueEntry(entry.id);
+  composeTimer(entry);
+}
+
+function toggleOrComposeTimer() {
+  if (controller.running.length > 1) return showMain('main');
+  if (controller.running.length === 1) return controller.stopTimer();
+  return continueOrCompose(controller.state.entries.find((entry) => entry.stop));
+}
+
 function toggleMain() {
   if (mainWin && mainWin.isVisible() && mainWin.isFocused()) mainWin.hide(); else showMain();
 }
@@ -187,15 +212,15 @@ function buildTrayMenu() {
     }
     else {
       const last = s.entries.find((e) => e.stop);
-      items.push({ label: last ? `Continue “${(last.description || '(no description)').slice(0, 40)}”` : 'Start timer', click: () => controller.toggleTimer() });
-      if (last) items.push({ label: 'Start new timer', click: () => controller.startTimer({}) });
+      items.push({ label: last ? `Continue “${(last.description || '(no description)').slice(0, 40)}”` : 'Start timer', click: () => continueOrCompose(last) });
+      if (last) items.push({ label: 'Start new timer', click: () => composeTimer() });
     }
     const today = entriesForDay(s.entries, Date.now(), zone());
     items.push({ type: 'separator' });
     items.push({ label: `Today: ${D.compact(totalSeconds(today, Date.now()))}`, enabled: false });
     const sub = today.slice(0, 10).map((e) => ({
       label: `${(e.description || '(no description)').slice(0, 36)}  ·  ${D.compact(D.entrySeconds(e, Date.now()))}${e.stop ? '' : '  ▶'}`,
-      click: () => { if (e.stop) controller.continueEntry(e.id); else showMain(); },
+      click: () => { if (e.stop) continueOrCompose(e); else showMain(); },
     }));
     items.push({ label: "Today's entries", submenu: sub.length ? sub : [{ label: 'No entries yet', enabled: false }] });
   }
@@ -239,7 +264,7 @@ function registerShortcuts() {
   globalShortcut.unregisterAll();
   shortcutErrors = {};
   const sc = store.settings().shortcuts;
-  const table = [['toggle', sc.toggle, () => controller.state.connected && (controller.running.length > 1 ? showMain('main') : controller.toggleTimer())], ['show', sc.show, () => showMain()]];
+  const table = [['toggle', sc.toggle, () => controller.state.connected && toggleOrComposeTimer()], ['show', sc.show, () => showMain()]];
   for (const [name, accel, fn] of table) {
     if (!accel) continue;
     try { if (!globalShortcut.register(accel, fn)) shortcutErrors[name] = 'Another app is using this shortcut'; }
@@ -432,8 +457,8 @@ function ipc() {
   h('timer:start', accountAction((p) => controller.startTimer(p || {})));
   h('timer:stop', accountAction((id) => controller.stopTimer(undefined, id)));
   h('tag:create', accountAction((name) => controller.createTag(name)));
-  h('timer:toggle', () => controller.running.length > 1 ? showMain('main') : controller.toggleTimer());
-  h('timer:continue', accountAction((id) => controller.continueEntry(id)));
+  h('timer:toggle', toggleOrComposeTimer);
+  h('timer:continue', accountAction((id) => continueOrCompose(controller.state.entries.find((entry) => entry.id === id))));
   h('entry:suggest', accountAction((text, excludeId) => controller.suggestEntryDescriptions(text, excludeId)));
   h('entry:create', accountAction((p) => controller.createEntry(p)));
   h('entry:split', accountAction((id, at) => controller.splitEntry(id, at)));
@@ -452,7 +477,7 @@ function ipc() {
     idle.configure(); pomodoro.configure();
     pushState();
   });
-  h('pomodoro', (cmd) => { if (cmd === 'start') pomodoro.begin(); else if (cmd === 'stop') pomodoro.end(); else pomodoro.advance(); });
+  h('pomodoro', (cmd, projectId) => { if (cmd === 'start') pomodoro.begin(projectId); else if (cmd === 'stop') pomodoro.end(); else pomodoro.advance(); });
   h('idle:resolve', async (action) => { const ops = await idle.resolve(action); if (idleWin && !idleWin.isDestroyed()) { const w = idleWin; idleWin = null; w.destroy(); } return ops.length; });
   h('app:openWeb', (p) => { const base = webBase(); if (base) return shell.openExternal(base + (p || '')); });
   h('app:checkUpdates', () => checkForUpdates(false));

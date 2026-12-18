@@ -1,12 +1,12 @@
 import {
-  formatDuration, entrySeconds, totalSeconds, isRunning, filterSuggestions, normalizeServerUrl, originPattern,
+  formatDuration, entrySeconds, totalSeconds, isRunning, filterPickerProjects, filterSuggestions, normalizeServerUrl, originPattern,
   TEAM_API_URL, TEAM_WEB_URL,
 } from '../lib/core.js';
 import {
   getSettings, saveSettings, getProjects, getTags, createTag, getTodayEntries, getRecentEntries,
   api,
 } from '../lib/api.js';
-import { getQueue, getCachedTimers } from '../lib/sync.js';
+import { getQueue, getCachedTimers, projectRequiredMessage } from '../lib/sync.js';
 import { isNetworkError, queuedEntries } from '../lib/offline.js';
 import { findIntegration } from '../lib/integrations.js';
 
@@ -80,7 +80,15 @@ async function loadQueue() {
   state.queued = queuedEntries(q);
   const el = $('offline');
   el.hidden = q.length === 0;
-  if (q.length) el.textContent = `Offline changes waiting to sync: ${q.length}. They will be sent when the server is reachable.`;
+  const rejected = state.queued.find((entry) => entry.validationError);
+  if (rejected) {
+    const label = rejected.description || '(no description)';
+    el.textContent = `Could not sync “${label}”. ${rejected.validationError} The draft is saved. Edit it to retry.`;
+  } else if (q.length) {
+    el.textContent = state.queued.some((entry) => !entry.project_id)
+      ? 'Choose a project to sync each unassigned offline entry.'
+      : `Offline changes waiting to sync: ${q.length}. They will be sent when the server is reachable.`;
+  }
   return q;
 }
 
@@ -91,7 +99,10 @@ async function sync() {
     state.timers = await getCachedTimers();
     if ((await loadQueue()).length) {
       // Pending offline changes: the cached view is the truth until they have been sent.
-      const [projects, tags] = await Promise.all([getProjects().catch(() => null), getTags().catch(() => null)]);
+      const [projects, tags] = await Promise.all([
+        getProjects().catch(async () => (await chrome.storage.local.get('projectsCache')).projectsCache),
+        getTags().catch(() => null),
+      ]);
       if (projects) state.projects = projects.filter((p) => p.active !== false);
       if (tags) state.tags = tags;
       render();
@@ -190,8 +201,17 @@ function renderEntries() {
     pr.append(dot, document.createTextNode(proj ? proj.name : 'No project'));
     info.append(d, pr);
     const dur = document.createElement('span'); dur.className = 'dur'; dur.textContent = formatDuration(entrySeconds(e));
-    const b = document.createElement('button'); b.type = 'button'; b.title = 'Continue'; b.setAttribute('aria-label', 'Continue this entry'); b.textContent = '▶';
-    b.addEventListener('click', () => start({ description: e.description, project_id: e.project_id, tag_ids: e.tag_ids || [], billable: !!e.billable }));
+    const b = document.createElement('button'); b.type = 'button';
+    if (e._local && (!e.project_id || e.validationError)) {
+      b.textContent = 'Choose project';
+      b.addEventListener('click', (event) => {
+        event.stopPropagation();
+        openProjectMenu(e);
+      });
+    } else {
+      b.title = 'Continue'; b.setAttribute('aria-label', 'Continue this entry'); b.textContent = '▶';
+      b.addEventListener('click', () => start({ description: e.description, project_id: e.project_id, tag_ids: e.tag_ids || [], billable: !!e.billable }));
+    }
     li.append(info, dur, b);
     ul.append(li);
   }
@@ -200,9 +220,18 @@ function renderEntries() {
 // ---------- actions ----------
 
 async function start(entry) {
+  if (!entry.project_id) {
+    state.draft = { ...entry };
+    selectTimer(null);
+    render();
+    showError(projectRequiredMessage);
+    openProjectMenu();
+    return;
+  }
   try {
     showError('');
-    const { entry: e, queued } = await timerAction('startEntry', entry);
+    const workspace_id = projectById(entry.project_id)?.workspace_id;
+    const { entry: e, queued } = await timerAction('startEntry', { ...entry, workspace_id });
     state.timers = await getCachedTimers();
     state.draft = { description: '', project_id: state.settings.defaultProjectId || null, tag_ids: [], billable: false };
     selectTimer(e);
@@ -317,9 +346,11 @@ desc.addEventListener('blur', () => {
 
 // project picker
 function closeMenus() { $('project-menu').hidden = true; $('tags-menu').hidden = true; }
-function openProjectMenu() {
+let projectTarget = null;
+function openProjectMenu(entry = active()) {
   const m = $('project-menu');
   closeMenus();
+  projectTarget = entry;
   m.hidden = false;
   $('project-search').value = '';
   renderProjects();
@@ -330,17 +361,35 @@ $('project-btn').addEventListener('click', () => {
 });
 $('project-search').addEventListener('input', renderProjects);
 function renderProjects() {
-  const q = $('project-search').value.trim().toLowerCase();
+  const q = $('project-search').value;
   const ul = $('project-list');
   ul.textContent = '';
-  const items = [{ id: null, name: 'No project', color: '' }, ...state.projects].filter((p) => !q || p.name.toLowerCase().includes(q));
+  const target = state.queued.find((entry) => entry.id === projectTarget?.id) || projectTarget;
+  const allowWorkspaceChange = !!target?.validationError;
+  const items = filterPickerProjects(state.projects, q, target?.workspace_id, allowWorkspaceChange);
+  const movesDraft = (project) => allowWorkspaceChange && String(project.workspace_id) !== String(target.workspace_id);
+  const choices = filterPickerProjects(state.projects, '', target?.workspace_id, allowWorkspaceChange);
+  if (allowWorkspaceChange && (!choices.length || choices.some(movesDraft))) {
+    const note = document.createElement('li');
+    note.textContent = choices.length
+      ? 'Choose a project in another workspace to move this draft. Its tags will be cleared.'
+      : 'No projects are available. The draft is still saved.';
+    ul.append(note);
+  }
   for (const p of items) {
     const li = document.createElement('li');
     li.setAttribute('role', 'option');
-    li.setAttribute('aria-selected', String(view().project_id === p.id));
+    li.setAttribute('aria-selected', String((projectTarget || state.draft).project_id === p.id));
     const dot = document.createElement('span'); dot.className = 'dot'; if (p.color) dot.style.background = p.color;
-    li.append(dot, document.createTextNode(p.name));
-    li.addEventListener('click', () => { closeMenus(); showError(''); patchRunning({ project_id: p.id }); });
+    li.append(dot, document.createTextNode(movesDraft(p) ? `${p.name} (Workspace ${p.workspace_id})` : p.name));
+    li.addEventListener('click', () => {
+      closeMenus();
+      showError('');
+      const patch = movesDraft(p)
+        ? { project_id: p.id, workspace_id: p.workspace_id, tag_ids: [] }
+        : { project_id: p.id };
+      patchRunning(patch, target);
+    });
     ul.append(li);
   }
 }

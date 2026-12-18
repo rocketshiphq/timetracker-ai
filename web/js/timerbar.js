@@ -156,7 +156,7 @@ export function createTimerBar({ getDate = () => dayKey(Date.now(), state.tz), o
 
   function pickProject(anchor, initialQuery = '', after) {
     openProjectPicker(anchor, {
-      selectedId: draft.project_id, initialQuery,
+      selectedId: draft.project_id, initialQuery, allowNone: false,
       onPick: (p) => { setFields({ project_id: p.project_id, task_id: p.task_id }); after && after(); },
       onClose: () => {},
     });

@@ -110,10 +110,13 @@ class TimeRepository(
 
     companion object {
         private const val CACHE_KEY = "cache"
+        private const val QUEUE_OWNER_MESSAGE =
+            "Reconnect the account that recorded these changes and sync them before switching accounts."
     }
 
-    private fun api(): TimeTrackerApi? {
-        val c = credentials.load() ?: return null
+    private fun api(): TimeTrackerApi? = credentials.load()?.let { api(it) }
+
+    private fun api(c: Credentials): TimeTrackerApi {
         apiCache?.let { if (it.first == c) return it.second }
         return apiFactory(c.baseUrl, c.token).also { apiCache = c to it }
     }
@@ -136,13 +139,13 @@ class TimeRepository(
             syncMutex.withLock {
                 val saved = credentials.load()
                 val memberId = _state.value.user?.id
-                val sameAccount = (saved?.baseUrl ?: cachedBaseUrl) == base &&
+                val sameAccount = (cachedBaseUrl ?: saved?.baseUrl) == base &&
                     (memberId?.let { it == session.user.id } ?: (saved?.token == tok))
                 if (!sameAccount) {
                     val knownOwner = cachedBaseUrl != null && memberId != null
                     if (saved != null || (knownOwner && !queue.isEmpty)) {
                         val message = if (queue.isEmpty) "Disconnect the current account before connecting another."
-                        else "Reconnect the account that recorded these changes and sync them before switching accounts."
+                        else QUEUE_OWNER_MESSAGE
                         throw ApiException(ApiException.Kind.HTTP, 409, message)
                     }
                     if (queue.isEmpty) store.put(CACHE_KEY, null) else queue.holdForRecovery(CACHE_KEY)
@@ -190,7 +193,7 @@ class TimeRepository(
                 TTJson.encodeToString(
                     Cache.serializer(),
                     Cache(s.user, s.workspaceId, s.entries, s.projects, s.clients, s.tags, s.favorites, s.prefs,
-                        credentials.load()?.baseUrl ?: cachedBaseUrl),
+                        cachedBaseUrl),
                 ),
             )
         }
@@ -200,7 +203,11 @@ class TimeRepository(
         _state.update {
             it.copy(
                 pending = queue.count,
-                lastError = if (outcome is ReplayOutcome.Synced || outcome is ReplayOutcome.Empty) null else queue.lastError ?: it.lastError,
+                lastError = when (outcome) {
+                    is ReplayOutcome.Synced, ReplayOutcome.Empty -> null
+                    is ReplayOutcome.Failed -> outcome.message
+                    else -> queue.lastError ?: it.lastError
+                },
                 offline = outcome is ReplayOutcome.Offline,
             )
         }
@@ -208,13 +215,42 @@ class TimeRepository(
 
     /** Replays the offline queue. Safe to call from a worker or receiver. */
     suspend fun flush(): ReplayOutcome = syncMutex.withLock {
-        val api = api() ?: return@withLock ReplayOutcome.Offline(queue.count)
-        doFlush(api)
+        val c = credentials.load() ?: return@withLock ReplayOutcome.Offline(queue.count)
+        doFlush(api(c), c.baseUrl)
     }
 
-    private suspend fun doFlush(api: TimeTrackerApi): ReplayOutcome {
-        val outcome = queue.replay(api) { temp, created ->
-            _state.update { s -> s.copy(entries = s.entries.map { if (it.id == temp) it.copy(id = created.id) else it }) }
+    private fun verifyAccount(session: Session, expectedUserId: Long?) {
+        if (expectedUserId != null && session.user.id != expectedUserId) {
+            throw ApiException(ApiException.Kind.HTTP, 409, QUEUE_OWNER_MESSAGE)
+        }
+    }
+
+    private suspend fun doFlush(api: TimeTrackerApi, baseUrl: String): ReplayOutcome {
+        if (queue.isEmpty) {
+            refreshQueueState(ReplayOutcome.Empty)
+            persist()
+            return ReplayOutcome.Empty
+        }
+        val userId = _state.value.user?.id
+        if (userId == null || cachedBaseUrl != baseUrl) {
+            return try {
+                queue.holdForRecovery(CACHE_KEY)
+                _state.value = RepoState(connected = isConnected, recoveryRequired = true)
+                ReplayOutcome.Empty
+            } catch (_: IOException) {
+                _state.update { it.copy(lastError = "Could not hold unsynced work without a verified account.") }
+                ReplayOutcome.Offline(queue.count)
+            }
+        }
+        val outcome = try {
+            verifyAccount(api.session(), userId)
+            _state.update { it.copy(authFailed = false) }
+            queue.replay(api, userId) { temp, created ->
+                _state.update { s -> s.copy(entries = s.entries.map { if (it.id == temp) it.copy(id = created.id) else it }) }
+            }
+        } catch (e: ApiException) {
+            if (e.kind == ApiException.Kind.UNAUTHORIZED) _state.update { it.copy(authFailed = true) }
+            if (e.isTransient) ReplayOutcome.Offline(queue.count) else ReplayOutcome.Failed(e.message, queue.count)
         }
         refreshQueueState(outcome)
         if (outcome is ReplayOutcome.Offline) scheduleSync()
@@ -232,15 +268,21 @@ class TimeRepository(
     /** Full reconciliation: flush the queue, then pull profile, metadata and recent entries. Returns true on success. */
     suspend fun refresh(): Boolean {
         return syncMutex.withLock {
-            val api = api() ?: return@withLock false
+            val c = credentials.load() ?: return@withLock false
+            val api = api(c)
             _state.update { it.copy(syncing = true) }
             try {
-                val outcome = doFlush(api)
+                if (queue.isEmpty && cachedBaseUrl != null && cachedBaseUrl != c.baseUrl) {
+                    throw ApiException(ApiException.Kind.HTTP, 409, "Disconnect the current account before connecting another.")
+                }
+                val outcome = doFlush(api, c.baseUrl)
                 if (outcome is ReplayOutcome.Offline) return@withLock false
+                val sess = api.session()
+                // A failed create can signal that the account changed during replay.
+                verifyAccount(sess, _state.value.user?.id)
                 val now = clock()
                 val from = now.minus(historyDays, ChronoUnit.DAYS).truncatedTo(ChronoUnit.DAYS)
                 coroutineScope {
-                    val session = async { api.session() }
                     val projects = async { api.projects() }
                     val clients = async { api.clients() }
                     val tags = async { api.tags() }
@@ -248,7 +290,6 @@ class TimeRepository(
                     val prefs = async { runCatching { api.preferences() }.getOrDefault(_state.value.prefs) }
                     val current = async { runCatching { api.currentEntry() }.getOrNull() }
                     val entries = async { api.entries(from, now.plus(1, ChronoUnit.DAYS)) }
-                    val sess = session.await()
                     val fetched = entries.await().filter { !it.isDeleted }
                     val cur = current.await()
                     _state.update { s ->
@@ -265,11 +306,13 @@ class TimeRepository(
                             projects = projects.await().sortedBy { it.name.lowercase() },
                             clients = clients.await(), tags = tags.await().sortedBy { it.name.lowercase() },
                             favorites = favorites.await(), prefs = prefs.await(),
-                            lastSyncAt = now, offline = false, authFailed = false, lastError = queue.lastError,
+                            lastSyncAt = now, offline = false, authFailed = false,
+                            lastError = (outcome as? ReplayOutcome.Failed)?.message ?: queue.lastError,
                             pending = queue.count,
                         )
                     }
                 }
+                cachedBaseUrl = c.baseUrl
                 lastSyncEpoch = clock().epochSecond
                 persist()
                 true
@@ -333,6 +376,7 @@ class TimeRepository(
         description: String = "", projectId: Long? = null, tagIds: List<Long> = emptyList(),
         billable: Boolean = false, start: Instant = clock(),
     ): TimeEntry {
+        require(projectId != null && projectId > 0) { "Not recorded. Choose a project and try again." }
         val ws = requireWorkspace()
         _state.value.running?.let { stopLocal(it, start) }
         val temp = queue.allocateTempId()
@@ -371,6 +415,7 @@ class TimeRepository(
     fun addManual(
         description: String, projectId: Long?, tagIds: List<Long>, billable: Boolean, start: Instant, stop: Instant,
     ): TimeEntry {
+        require(projectId != null && projectId > 0) { "Not recorded. Choose a project and try again." }
         require(stop > start) { "End must be after start" }
         val ws = requireWorkspace()
         val temp = queue.allocateTempId()
@@ -387,6 +432,7 @@ class TimeRepository(
     fun updateEntry(id: Long, patch: EntryPatch) {
         if (patch.isEmpty) return
         val current = _state.value.entries.firstOrNull { it.id == id } ?: return
+        require(current.projectId == null || !patch.clearProject) { "Not recorded. Choose a project and try again." }
         val base = baseFor(current, patch)
         val updated = patch.apply(current).let {
             it.copy(duration = it.stop?.let { s -> s.epochSecond - it.start.epochSecond } ?: -it.start.epochSecond)

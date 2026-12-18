@@ -6,17 +6,13 @@ struct ProjectPicker: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @Binding var projectId: Int?
+    var workspaceId: Int? = nil
     @State private var query = ""
 
     var body: some View {
         NavigationStack {
             List {
-                Button {
-                    projectId = nil; dismiss()
-                } label: {
-                    HStack { ProjectLabel(project: nil); Spacer(); if projectId == nil { Image(systemName: "checkmark") } }
-                }
-                ForEach(ProjectGrouping.groups(projects: model.projects, clients: model.clients, query: query)) { group in
+                ForEach(ProjectGrouping.groups(projects: model.recordingProjects(in: workspaceId ?? model.workspaceId), clients: model.clients, query: query)) { group in
                     Section(group.clientName ?? "No client") {
                         ForEach(group.projects) { p in
                             Button {
@@ -46,10 +42,11 @@ struct TagPicker: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @Binding var tagIds: [Int]
+    var workspaceId: Int? = nil
 
     var body: some View {
         NavigationStack {
-            List(model.tags) { t in
+            List(model.tags.filter { $0.workspaceId == nil || $0.workspaceId == (workspaceId ?? model.workspaceId) }) { t in
                 Button {
                     if let i = tagIds.firstIndex(of: t.id) { tagIds.remove(at: i) } else { tagIds.append(t.id) }
                 } label: {

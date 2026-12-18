@@ -1,11 +1,12 @@
 // Idle detection: Idle Detection API when permitted, otherwise input/visibility heuristics.
 import { h, openDialog, toast, toastError } from './ui.js';
 import { state, on } from './state.js';
-import { cache, stopTimer, startTimer, splitEntry, entryFields } from './data.js';
+import { cache, updateEntry, stopTimer, startTimer, splitEntry, entryFields } from './data.js';
 import { idleStart, planIdleChoice } from './idle.js';
 import { isRunning, startMs } from './entries.js';
 import { fmtClockMs } from './fmt.js';
 import { formatDuration } from './duration.js';
+import { chooseRecordingProject } from './components.js';
 
 let lastInput = Date.now();
 let idleSince = null;      // ms when the idle period started
@@ -69,15 +70,25 @@ async function askUser() {
 
 async function apply(choice, since, now, cur) {
   if (!cache.has(cur.id) || !isRunning(cache.get(cur.id))) return;
-  const steps = planIdleChoice(choice, { idleStartMs: since, nowMs: now });
+  const steps = planIdleChoice(choice, { idleStartMs: since, nowMs: now, needsProject: !cur.project_id });
   let second;
   try {
+    let project_id = cur.project_id;
+    if (!project_id && steps.some((s) => s.op === 'start_copy' || s.op === 'split')) {
+      project_id = await chooseRecordingProject('Continue timer', cur.workspace_id);
+      const current = cache.get(cur.id);
+      if (!project_id || !current || !isRunning(current) || current.project_id) return;
+    }
     for (const s of steps) {
-      if (s.op === 'stop' && s.target === 'second') {
+      if (s.op === 'assign_project') {
+        // Required fields are checked when stopping the original timer.
+        const updated = await updateEntry(cur.id, { project_id });
+        if (!updated || !isRunning(updated)) return;
+      } else if (s.op === 'stop' && s.target === 'second') {
         if (second) await stopTimer(s.at, second.id);
       } else if (s.op === 'stop') await stopTimer(s.at, cur.id);
-      else if (s.op === 'start_copy') await startTimer({ ...entryFields(cur), billable: cur.billable }, s.at);
-      else if (s.op === 'split') [, second] = await splitEntry(cur.id, s.at);
+      else if (s.op === 'start_copy') await startTimer({ ...entryFields(cur), project_id, billable: cur.billable }, s.at, cur.workspace_id);
+      else if (s.op === 'split') [, second] = await splitEntry(cur.id, s.at, project_id);
     }
     if (choice === 'discard') toast('Idle time discarded. The timer was stopped at the start of the idle period.');
     if (choice === 'discard_continue') toast('Idle time discarded. The timer continues.');

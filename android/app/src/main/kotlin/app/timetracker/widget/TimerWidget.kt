@@ -3,6 +3,7 @@ package app.timetracker.widget
 import android.content.Context
 import android.os.SystemClock
 import android.widget.RemoteViews
+import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -124,14 +125,18 @@ class StopTimerAction : ActionCallback {
     }
 }
 
-/** Start re-runs the most recent entry (description, project, tags), or an empty timer when there is none. */
+/** Start re-runs the most recent entry when it has a project. */
 class StartTimerAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val c = context.container
         val s = c.repo.state.value
         if (s.workspaceId == null || s.running != null) return
         val last = s.entries.firstOrNull { !it.isRunning }
-        if (last != null) c.repo.continueEntry(last) else c.repo.startTimer()
+        if (last?.projectId == null) {
+            Toast.makeText(context, "Not recorded. Choose a project in Time Tracker.", Toast.LENGTH_LONG).show()
+            return
+        }
+        c.repo.continueEntry(last)
         c.refreshSurfaces()
         c.repo.flush()
         c.refreshSurfaces()

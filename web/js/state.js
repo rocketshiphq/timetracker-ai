@@ -30,7 +30,7 @@ export const state = {
   current: null,   // most recently started running entry or null
   running: [],
   online: navigator.onLine,
-  pending: 0, syncing: false,
+  pending: 0, pendingProject: false, syncing: false,
 };
 
 const listeners = new Map();

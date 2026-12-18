@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import java.io.IOException
 import java.time.Instant
 import java.util.UUID
 
@@ -64,6 +65,8 @@ data class QueueItem(
     val createdAt: Long = System.currentTimeMillis(),
     val attempts: Int = 0,
     val lastError: String? = null,
+    // Older builds never saved whether they had already sent a create.
+    val createSubmitted: Boolean? = null,
 )
 
 sealed class ReplayOutcome {
@@ -88,6 +91,8 @@ class OfflineQueue(private val store: KeyValueStore = MemoryStore(), private val
     private var items = mutableListOf<QueueItem>()
     private val idMap = HashMap<Long, Long>()
     private var nextTempId = -1L
+    private var inFlightId: String? = null
+    private class LegacyCreateWithoutReceipt : Exception()
 
     init { load() }
 
@@ -110,7 +115,9 @@ class OfflineQueue(private val store: KeyValueStore = MemoryStore(), private val
     fun enqueue(op: QueuedOperation): Unit = synchronized(lock) {
         try {
             val unsentTemp = op.targetId < 0 && idMap[op.targetId] == null
-            val createIdx = if (unsentTemp) items.indexOfFirst { it.op is QueuedOperation.Create && it.op.tempId == op.targetId } else -1
+            val createIdx = if (unsentTemp) items.indexOfFirst {
+                it.op is QueuedOperation.Create && it.op.tempId == op.targetId && it.createSubmitted == false
+            } else -1
             when {
                 op is QueuedOperation.Delete && createIdx >= 0 -> { items.removeAll { it.op.targetId == op.id }; return }
                 op is QueuedOperation.Update && createIdx >= 0 -> {
@@ -139,7 +146,7 @@ class OfflineQueue(private val store: KeyValueStore = MemoryStore(), private val
                 op is QueuedOperation.Update -> {
                     val last = items.lastOrNull()
                     val lastOp = last?.op
-                    if (lastOp is QueuedOperation.Update && lastOp.id == op.id) {
+                    if (lastOp is QueuedOperation.Update && lastOp.id == op.id && last.id != inFlightId) {
                         val base = JsonObject((op.base ?: JsonObject(emptyMap())) + (lastOp.base ?: JsonObject(emptyMap())))
                         items[items.size - 1] = last.copy(
                             op = lastOp.copy(patch = lastOp.patch.merged(op.patch), base = base.takeIf { it.isNotEmpty() }),
@@ -149,14 +156,16 @@ class OfflineQueue(private val store: KeyValueStore = MemoryStore(), private val
                 }
                 else -> {}
             }
-            items.add(QueueItem(op = op))
+            items.add(QueueItem(op = op, createSubmitted = if (op is QueuedOperation.Create) false else null))
         } finally {
             save()
         }
     }
 
     /** Discard the first (blocking) item, e.g. after a permanent failure the user chose to drop. */
-    fun dropFirst() = synchronized(lock) { if (items.isNotEmpty()) items.removeAt(0); save() }
+    fun dropFirst() = synchronized(lock) {
+        if (items.isNotEmpty() && inFlightId == null) { items.removeAt(0); save() }
+    }
     fun clear(cacheKey: String) = synchronized(lock) {
         store.putAll(mapOf(key to null, cacheKey to null))
         items.clear()
@@ -186,17 +195,24 @@ class OfflineQueue(private val store: KeyValueStore = MemoryStore(), private val
      * Replays pending items in order and stops at the first failure. Calls [onCreated] when a temp id is
      * resolved so the caller can swap it in local state.
      */
-    suspend fun replay(api: TimeTrackerApi, onCreated: ((Long, TimeEntry) -> Unit)? = null): ReplayOutcome {
+    suspend fun replay(api: TimeTrackerApi, userId: Long, onCreated: ((Long, TimeEntry) -> Unit)? = null): ReplayOutcome {
         if (isEmpty) return ReplayOutcome.Empty
         var sent = 0
         while (true) {
-            val op = synchronized(lock) { items.firstOrNull()?.let { remap(it.op) } } ?: return ReplayOutcome.Synced(sent)
+            val item = try { nextOperation() } catch (_: LegacyCreateWithoutReceipt) {
+                return ReplayOutcome.Failed("Check whether this earlier offline entry was recorded before clearing the pending change.", count)
+            } catch (_: IOException) {
+                return ReplayOutcome.Failed("Could not save offline sync progress on this device.", count)
+            } ?: return ReplayOutcome.Synced(sent)
+            val op = item.op
+            var created: TimeEntry? = null
             try {
                 when (op) {
                     is QueuedOperation.Create -> {
-                        val created = api.createEntry(op.entry)
-                        synchronized(lock) { idMap[op.tempId] = created.id; save() }
-                        onCreated?.invoke(op.tempId, created)
+                        if (resolve(op.tempId) == op.tempId) {
+                            val receipt = OfflineCreateReceipt(userId, "tmp-${item.id.replace("-", "")}")
+                            created = api.createEntry(op.entry, receipt)
+                        }
                     }
                     is QueuedOperation.Stop -> {
                         if (op.id < 0) throw ApiException(ApiException.Kind.HTTP, 400, "Unresolved temporary id")
@@ -212,17 +228,65 @@ class OfflineQueue(private val store: KeyValueStore = MemoryStore(), private val
                 // A delete of something already gone counts as done.
                 if (!(op is QueuedOperation.Delete && e.kind == ApiException.Kind.HTTP && e.status == 404)) return noteFailure(e)
             } catch (e: kotlinx.coroutines.CancellationException) {
+                synchronized(lock) { inFlightId = null }
                 throw e
             } catch (e: Exception) {
                 return noteFailure(ApiException(ApiException.Kind.NETWORK, message = e.message ?: "error"))
             }
-            dropFirst()
+            if (!finishOperation(item, created)) {
+                return ReplayOutcome.Failed("Could not save offline sync progress on this device.", count)
+            }
+            if (op is QueuedOperation.Create && created != null) onCreated?.invoke(op.tempId, created)
             sent += 1
         }
     }
 
+    private fun nextOperation(): QueueItem? = synchronized(lock) {
+        val first = items.firstOrNull() ?: return null
+        val create = first.op as? QueuedOperation.Create
+        val needsReceipt = create != null && idMap[create.tempId] == null
+        if (needsReceipt && first.createSubmitted == null) throw LegacyCreateWithoutReceipt()
+        val item = if (needsReceipt && first.createSubmitted == false) {
+            first.copy(createSubmitted = true).also {
+                items[0] = it
+                try { store.put(key, encode()) } catch (error: IOException) {
+                    items[0] = first
+                    throw error
+                }
+            }
+        } else first
+        inFlightId = item.id
+        item.copy(op = remap(item.op))
+    }
+
+    private fun finishOperation(item: QueueItem, created: TimeEntry?): Boolean = synchronized(lock) {
+        val first = items.firstOrNull()
+        inFlightId = null
+        if (first?.id != item.id) return false
+        val tempId = (first.op as? QueuedOperation.Create)?.tempId
+        val previousId = tempId?.let { idMap[it] }
+        if (tempId != null && created != null) idMap[tempId] = created.id
+        items.removeAt(0)
+        try {
+            store.put(key, encode())
+            true
+        } catch (_: IOException) {
+            items.add(0, first)
+            if (tempId != null) {
+                if (previousId != null) idMap[tempId] = previousId else idMap.remove(tempId)
+            }
+            false
+        }
+    }
+
     private fun noteFailure(e: ApiException): ReplayOutcome = synchronized(lock) {
-        if (items.isNotEmpty()) items[0] = items[0].copy(attempts = items[0].attempts + 1, lastError = e.message)
+        val first = items.firstOrNull()
+        if (first != null && first.id == inFlightId) {
+            val rejected = e.projectRequiredBeforeRecording && first.op is QueuedOperation.Create && first.op.entry.projectId == null
+            items[0] = first.copy(attempts = first.attempts + 1, lastError = e.message,
+                createSubmitted = if (rejected) false else first.createSubmitted)
+        }
+        inFlightId = null
         save()
         if (e.isTransient) ReplayOutcome.Offline(items.size) else ReplayOutcome.Failed(e.message, items.size)
     }

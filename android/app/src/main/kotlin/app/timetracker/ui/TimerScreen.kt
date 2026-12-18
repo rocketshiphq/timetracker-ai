@@ -62,6 +62,7 @@ fun TimerScreen(vm: MainViewModel, state: RepoState, onEdit: (TimeEntry) -> Unit
     val now by rememberNow()
     val zone = ZoneId.systemDefault()
     val groups = remember(state.entries, now.epochSecond / 30) { Totals.groupByDay(state.entries, zone, now) }
+    var pendingContinue by remember { mutableStateOf<TimeEntry?>(null) }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -79,7 +80,9 @@ fun TimerScreen(vm: MainViewModel, state: RepoState, onEdit: (TimeEntry) -> Unit
                 groups.forEach { g ->
                     item(key = "h-${g.date}") { DayHeader(g, now) }
                     items(g.entries, key = { it.id }) { e ->
-                        EntryRow(e, state, now, onClick = { onEdit(e) }, onContinue = { vm.continueEntry(e) })
+                        EntryRow(e, state, now, onClick = { onEdit(e) }, onContinue = {
+                            if (e.projectId != null) vm.continueEntry(e) else pendingContinue = e
+                        })
                         HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerHigh)
                     }
                 }
@@ -91,6 +94,11 @@ fun TimerScreen(vm: MainViewModel, state: RepoState, onEdit: (TimeEntry) -> Unit
                 }
             }
         }
+    }
+    pendingContinue?.let { entry ->
+        ProjectPickerDialog(state, null, { projectId ->
+            if (vm.start(entry.description, projectId, entry.tagIds, entry.billable)) pendingContinue = null
+        }, { pendingContinue = null })
     }
 }
 
@@ -172,7 +180,10 @@ private fun IdleTimer(vm: MainViewModel, state: RepoState) {
     val project = state.project(projectId)
 
     fun go() {
-        vm.start(desc.trim(), projectId, tagIds, billable)
+        if (!vm.start(desc.trim(), projectId, tagIds, billable)) {
+            if (projectId == null) showProjects = true
+            return
+        }
         desc = ""; projectId = null; tagIds = emptyList(); billable = false; suppress = false
     }
 

@@ -28,7 +28,7 @@ struct ManualEntryView: View {
                 HStack {
                     Button { model.showProjects.toggle() } label: { ProjectLabel(store: store, projectId: model.projectId) }
                         .popover(isPresented: $model.showProjects) {
-                            ProjectPicker(store: store, selected: model.projectId) { model.projectId = $0; model.showProjects = false }
+                            ProjectPicker(store: store, selected: model.projectId, workspaceId: store.entries.first(where: { $0.id == model.editingId })?.workspaceId) { model.projectId = $0; model.showProjects = false }
                         }
                     Button { model.showTags.toggle() } label: { Label(model.tagIds.isEmpty ? "Tags" : "\(model.tagIds.count) tags", systemImage: "tag") }
                         .popover(isPresented: $model.showTags) {
@@ -135,6 +135,14 @@ final class ManualEntryModel: ObservableObject {
 
     init() { reset() }
 
+    func loadDraft(_ title: String, start: Date, end: Date) {
+        reset()
+        description = title
+        day = start
+        self.start = start
+        self.end = end
+    }
+
     func reset() {
         editingId = nil; editingAccount = nil; description = ""; projectId = nil; tagIds = []
         let now = Date()
@@ -193,7 +201,7 @@ final class ManualEntryModel: ObservableObject {
         let message: String?
         if let id = editingId {
             let running = store.entries.first { $0.id == id }?.isRunning ?? false
-            let patch = EntryPatch(description: description, projectId: projectId, clearProject: projectId == nil,
+            let patch = EntryPatch(description: description, projectId: projectId,
                                    tagIds: tagIds, start: r.start, stop: running ? nil : r.end)
             message = await store.updateChecked(id, patch: patch, account: account)
         } else {

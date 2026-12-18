@@ -19,8 +19,11 @@ struct TimerSnapshot: Codable, Equatable {
         var projectColor: String?
         var tagIds: [Int]
         var billable: Bool
+        var canRestart: Bool? = nil
     }
     var connected = false
+    var owner: String?
+    var userId: Int?
     var running: Running?
     /// Seconds tracked today in finished entries (the running entry is not included).
     var completedToday = 0
@@ -77,13 +80,44 @@ struct TimerSnapshot: Codable, Equatable {
 enum SharedStore {
     private static let key = "timerSnapshot.v1"
 
-    static func load(defaults: UserDefaults = AppGroup.defaults) -> TimerSnapshot {
-        guard let data = defaults.data(forKey: key),
-              let s = try? JSONDecoder().decode(TimerSnapshot.self, from: data) else { return .empty }
-        return s
+    private static func snapshotURL(for queueURL: URL) -> URL {
+        queueURL.deletingPathExtension().appendingPathExtension("snapshot.json")
     }
 
-    static func save(_ s: TimerSnapshot, defaults: UserDefaults = AppGroup.defaults) {
-        if let data = try? JSONEncoder().encode(s) { defaults.set(data, forKey: key) }
+    static func owner(for credentials: Credentials) -> String {
+        OfflineQueue.accountID(baseURL: credentials.baseURL, token: credentials.token)
+    }
+
+    static func load() -> TimerSnapshot {
+        guard let credentials = KeychainCredentialStore().load() else { return .empty }
+        let snapshot = load(defaults: AppGroup.defaults, queueURL: AppGroup.queueURL)
+        return snapshot.owner == owner(for: credentials) ? snapshot : .empty
+    }
+
+    static func load(defaults: UserDefaults, queueURL: URL? = nil) -> TimerSnapshot {
+        let fallback = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(TimerSnapshot.self, from: $0) }
+        guard let queueURL, let data = try? Data(contentsOf: snapshotURL(for: queueURL)),
+              let snapshot = try? JSONDecoder().decode(TimerSnapshot.self, from: data) else { return fallback ?? .empty }
+        // A failed atomic replacement can leave an older file beside newer app-group defaults.
+        if let fallback, fallback.owner == snapshot.owner, fallback.updatedAt > snapshot.updatedAt { return fallback }
+        return snapshot
+    }
+
+    @discardableResult
+    static func save(_ s: TimerSnapshot, defaults: UserDefaults, queueURL: URL? = nil) -> Bool {
+        guard let data = try? JSONEncoder().encode(s) else { return false }
+        if let queueURL {
+            let url = snapshotURL(for: queueURL)
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: url, options: .atomic)
+            } catch {
+                // Keep widgets usable when no snapshot file can be created.
+                defaults.set(data, forKey: key)
+                return false
+            }
+        }
+        defaults.set(data, forKey: key)
+        return true
     }
 }

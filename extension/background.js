@@ -6,7 +6,7 @@ import { OPTIONAL_INTEGRATIONS, integrationsToRegister } from './lib/integration
 import {
   api, getSettings, ApiError,
 } from './lib/api.js';
-import { doStart, doStop, doEdit, replayQueue, getCachedTimers, clearCachedTimers, refreshCachedTimers } from './lib/sync.js';
+import { doStart, doStop, doEdit, replayQueue, getCachedTimers, clearCachedTimers, refreshCachedTimers, projectRequiredMessage } from './lib/sync.js';
 import { pageEntryFor, originPattern } from './lib/core.js';
 
 const TICK = 'tt-tick';
@@ -185,13 +185,18 @@ function notify(id, title, message, buttons) {
 
 chrome.notifications.onButtonClicked.addListener(async (id, idx) => {
   if (id === 'tt-reminder' && idx === 0) {
-    await quickStart();
+    try { await quickStart(); }
+    catch (error) { notify('tt-err', 'Time Tracker', error.message); }
   } else if (id === 'tt-idle') {
     const p = await getLocal('idlePrompt');
     if (!p) return;
     const cur = (await refreshRunning()).find((entry) => entry.id === p.entryId);
     if (cur) {
       try {
+        if (idx === 1 && !cur.project_id) {
+          notify('tt-err', 'Time Tracker', 'Timer still running. Assign a project before discarding idle time and continuing.');
+          return;
+        }
         await doStop(cur, p.idleSince);
         if (idx === 1) {
           await doStart({
@@ -262,13 +267,13 @@ chrome.commands.onCommand.addListener(async (cmd) => {
       if (!tab || !originPattern(tab.url)) { notify('tt-err', 'Time Tracker', 'Open a web page first, then use the shortcut.'); return; }
       await startForPage({ title: tab.title, url: tab.url });
     } catch (e) {
-      notify('tt-err', 'Time Tracker', e?.status === 400 ? `${e.message} Open the popup to finish the running entry.` : 'Could not start the timer. Check your settings.');
+      notify('tt-err', 'Time Tracker', e?.message === projectRequiredMessage ? e.message : 'Could not start the timer. Check your settings.');
     }
     return;
   }
   if (cmd === 'toggle-timer') {
     toggle().catch((e) => notify('tt-err', 'Time Tracker',
-      e?.status === 400 ? `${e.message} Open the popup to finish the entry.` : 'Could not toggle the timer. Check your settings.'));
+      e?.status === 400 ? e.message : 'Could not toggle the timer. Check your settings.'));
   }
 });
 
@@ -277,14 +282,14 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     try {
       if (info.linkUrl && !info.pageUrl) return;
       await startForPage({ title: tab?.title || info.pageUrl, url: tab?.url || info.pageUrl });
-    } catch { notify('tt-err', 'Time Tracker', 'Could not start the timer. Check your settings.'); }
+    } catch (e) { notify('tt-err', 'Time Tracker', e.message); }
     return;
   }
   if (info.menuItemId !== 'start-selection' || !info.selectionText) return;
   try {
     await quickStart({ description: info.selectionText.replace(/\s+/g, ' ').trim().slice(0, 500) });
-  } catch {
-    notify('tt-err', 'Time Tracker', 'Could not start the timer. Check your settings.');
+  } catch (e) {
+    notify('tt-err', 'Time Tracker', e.message);
   }
 });
 

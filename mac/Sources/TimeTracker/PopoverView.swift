@@ -10,7 +10,6 @@ struct PopoverView: View {
     let commands: AppCommands
     var workspace = false
 
-    @State private var draft = DraftEntry()
     @State private var composingTimer = false
     @State private var runningText = ""
     @State private var descriptionDirty = false
@@ -201,12 +200,15 @@ struct PopoverView: View {
 
     // MARK: timer card
 
-    private var running: TTTimeEntry? { composingTimer ? nil : store.current }
+    private var running: TTTimeEntry? { composingTimer || store.timerProjectRequired ? nil : store.current }
 
     private var timerCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             if store.needsReconnect {
                 Label("The token was rejected. Reconnect in Settings.", systemImage: "exclamationmark.triangle.fill").font(TrackerTypography.caption).foregroundStyle(.red)
+            }
+            if store.timerProjectRequired {
+                Text(TrackerStore.projectRequiredMessage).font(TrackerTypography.caption).foregroundStyle(.red)
             }
             if workspace {
                 HStack(spacing: 12) {
@@ -224,27 +226,30 @@ struct PopoverView: View {
             }
             suggestions
             HStack(spacing: 8) {
-                Button { showProjects.toggle() } label: { ProjectLabel(store: store, projectId: running?.projectId ?? draft.projectId) }
+                Button { showProjects.toggle() } label: { ProjectLabel(store: store, projectId: running?.projectId ?? store.timerDraft.projectId) }
                     .buttonStyle(.bordered).controlSize(.small)
                     .popover(isPresented: $showProjects) {
-                        ProjectPicker(store: store, selected: running?.projectId ?? draft.projectId) { id in
+                        ProjectPicker(store: store, selected: running?.projectId ?? store.timerDraft.projectId, workspaceId: running?.workspaceId) { id in
                             showProjects = false
-                            if let r = running { store.update(r.id, patch: id == nil ? EntryPatch(clearProject: true) : EntryPatch(projectId: id)) }
-                            else { draft.projectId = id }
+                            if let r = running { store.update(r.id, patch: EntryPatch(projectId: id)) }
+                            else {
+                                store.timerDraft.projectId = id
+                                if store.timerProjectRequired { composingTimer = true; store.timerProjectRequired = false }
+                            }
                         }
                     }
-                let tagIds = running?.tagIds ?? draft.tagIds
+                let tagIds = running?.tagIds ?? store.timerDraft.tagIds
                 Button { showTags.toggle() } label: { Label(tagIds.isEmpty ? "Tags" : "\(tagIds.count)", systemImage: "tag") }
                     .buttonStyle(.bordered).controlSize(.small)
                     .popover(isPresented: $showTags) {
                         let timerID = running?.id
                         TagPicker(store: store, selected: Binding(get: {
                             if let timerID { return store.activeTimer(id: timerID)?.tagIds ?? [] }
-                            return draft.tagIds
+                            return store.timerDraft.tagIds
                         }, set: { new in
                             if let timerID {
                                 if let entry = store.activeTimer(id: timerID) { store.update(entry.id, patch: EntryPatch(tagIds: new)) }
-                            } else { draft.tagIds = new }
+                            } else { store.timerDraft.tagIds = new }
                         }), workspaceId: running?.workspaceId)
                     }
                 Spacer()
@@ -282,7 +287,7 @@ struct PopoverView: View {
     }
 
     private var descriptionField: some View {
-        TextField(running == nil ? "What are you working on?" : "Description", text: running == nil ? $draft.description : Binding(
+        TextField(running == nil ? "What are you working on?" : "Description", text: running == nil ? $store.timerDraft.description : Binding(
             get: { runningText },
             set: { runningText = $0; descriptionDirty = true }
         ))
@@ -304,7 +309,7 @@ struct PopoverView: View {
 
     @ViewBuilder private var continueButton: some View {
         if running == nil, store.latestStopped != nil {
-            Button { store.continueLatest(); composingTimer = false } label: { Label("Continue latest", systemImage: "arrow.counterclockwise") }
+            Button { if store.continueLatest() != nil { composingTimer = false } } label: { Label("Continue latest", systemImage: "arrow.counterclockwise") }
                 .controlSize(.small)
         }
     }
@@ -321,14 +326,14 @@ struct PopoverView: View {
     }
 
     @ViewBuilder private var suggestions: some View {
-        let text = running == nil ? draft.description : runningText
+        let text = running == nil ? store.timerDraft.description : runningText
         let items = descFocused ? store.descriptionSuggestions(matching: text) : []
         if !items.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(items) { e in
                     Button {
                         if running == nil {
-                            draft.description = e.description; draft.projectId = e.projectId; draft.tagIds = e.tagIds
+                            store.timerDraft = DraftEntry(description: e.description, projectId: e.projectId, tagIds: e.tagIds)
                         } else { runningText = e.description; store.update(running!.id, patch: EntryPatch(description: e.description, projectId: e.projectId)) }
                     } label: {
                         HStack { Text(e.description).lineLimit(1); Spacer(); ProjectLabel(store: store, projectId: e.projectId).font(TrackerTypography.caption).foregroundStyle(.secondary) }
@@ -340,8 +345,8 @@ struct PopoverView: View {
     }
 
     private func start() {
-        guard editorAccount == store.accountGeneration, store.startTimer(draft) != nil else { return }
-        draft = DraftEntry()
+        guard editorAccount == store.accountGeneration, store.startTimer(store.timerDraft) != nil else { return }
+        store.timerDraft = DraftEntry()
         composingTimer = false
         syncRunningText()
         descFocused = true
@@ -363,7 +368,6 @@ struct PopoverView: View {
 
     private func resetEditor() {
         editorAccount = store.accountGeneration
-        draft = DraftEntry()
         composingTimer = false
         splitEntry = nil
         discardOperation = nil
@@ -625,7 +629,7 @@ struct PopoverView: View {
                     }
                     if ev.start <= Date() {
                         Button("Add entry") {
-                            if let ws = store.workspaceId { store.createEntry(NewEntry(workspaceId: ws, description: ev.title, billable: true, start: ev.start, stop: min(ev.end, Date()))) }
+                            commands.openCalendarEntry(ev.title, ev.start, min(ev.end, Date()))
                         }.controlSize(.small).help("Create an entry for the event's time")
                     }
                 }.opacity(ev.end <= Date() ? 0.75 : 1)

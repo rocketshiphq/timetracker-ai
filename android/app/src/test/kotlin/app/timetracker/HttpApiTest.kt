@@ -48,6 +48,24 @@ class HttpApiTest {
         assertTrue(e.isRunning)
     }
 
+    @Test fun unavailableOfflineCreateEndpointNeverFallsBackToAnUnkeyedRequest() = runTest {
+        server.enqueue(json("""{"detail":"Not Found"}""", 404))
+        val draft = NewEntry(3, "Offline", projectId = 4, start = Instant.parse("2026-10-20T09:00:00Z"))
+        val receipt = OfflineCreateReceipt(7, "tmp-" + "0".repeat(32))
+        val error = runCatching { api.createEntry(draft, receipt) }.exceptionOrNull() as ApiException
+        assertEquals(404, error.status)
+        assertTrue(error.message.contains("server must support offline sync"))
+        val request = server.takeRequest()
+        val url = request.requestUrl!!
+        assertEquals("POST", request.method)
+        assertEquals("/api/v9/workspaces/3/offline-replay/v1", url.encodedPath)
+        assertEquals("7", url.queryParameter("expected_user_id"))
+        assertEquals("create", url.queryParameter("operation"))
+        assertEquals(receipt.operationId, url.queryParameter("offline_id"))
+        assertEquals(JsonPrimitive(4), TTJson.parseToJsonElement(request.body.readUtf8()).jsonObject["project_id"])
+        assertEquals(1, server.requestCount)
+    }
+
     @Test fun manualEntryBodyHasStopAndDuration() = runTest {
         server.enqueue(json("""{"id":9,"workspace_id":3,"start":"2026-10-20T09:00:00Z","stop":"2026-10-20T10:00:00Z","duration":3600}"""))
         api.createEntry(NewEntry(3, "m", start = Instant.parse("2026-10-20T09:00:00Z"), stop = Instant.parse("2026-10-20T10:00:00Z")))

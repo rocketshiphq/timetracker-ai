@@ -1,6 +1,6 @@
 // Offline queue logic (pure). Operations are recorded when the network is down and replayed in order on reconnect.
 // op shapes:
-//   { op: 'start', localId, body: { description, project_id, tag_ids, billable, start, stop? } }
+//   { op: 'start', localId, body: { workspace_id, description, project_id, tag_ids, billable, start, stop? }, validationError? }
 //   { op: 'stop',  target, stop, start? }
 //   { op: 'edit',  target, patch, base }     base = the server values of the patched fields when the edit was made
 // target is a server entry id (number) or the localId (string) of an entry created offline.
@@ -42,7 +42,11 @@ export function enqueue(queue, op) {
   if (op.op === 'start') { q.push(op); return q; }
   const startOp = isLocalId(op.target) ? q.find((x) => x.op === 'start' && x.localId === op.target) : null;
   if (op.op === 'edit') {
-    if (startOp) { Object.assign(startOp.body, op.patch); return q; }
+    if (startOp) {
+      Object.assign(startOp.body, op.patch);
+      delete startOp.validationError;
+      return q;
+    }
     const prev = q.find((x) => x.op === 'edit' && x.target === op.target);
     if (prev) {
       Object.assign(prev.patch, op.patch);
@@ -62,7 +66,10 @@ export function enqueue(queue, op) {
 
 /** Entries to show in lists for queued starts. */
 export function queuedEntries(queue) {
-  return (queue || []).filter((x) => x.op === 'start').map((x) => localEntryFrom(x.body, x.localId, x.body.workspace_id));
+  return (queue || []).filter((x) => x.op === 'start').map((x) => ({
+    ...localEntryFrom(x.body, x.localId, x.body.workspace_id),
+    validationError: x.validationError,
+  }));
 }
 
 /** Server id for a target, or null if it is a local id that has not synced. */

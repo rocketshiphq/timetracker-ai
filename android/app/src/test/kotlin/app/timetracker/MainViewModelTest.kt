@@ -65,7 +65,7 @@ class MainViewModelTest {
 
     @Test fun startBeforeWorkspaceKnownReportsMessage() {
         val vm = vm()
-        vm.start("x", null, emptyList(), false)
+        vm.start("x", 10, emptyList(), false)
         assertNotNull(vm.message.value)
     }
 

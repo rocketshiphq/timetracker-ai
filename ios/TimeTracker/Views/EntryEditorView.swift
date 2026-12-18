@@ -9,6 +9,11 @@ struct EntryEditorView: View {
     @State private var showProjects = false
     @State private var showTags = false
     @State private var confirmDelete = false
+    @State private var attemptedSave = false
+
+    private var needsProject: Bool {
+        (editor.draft.projectId ?? 0) <= 0 && (editor.original == nil || (editor.original?.projectId ?? 0) > 0)
+    }
 
     init(entry: TTTimeEntry?) {
         _editor = State(initialValue: EntryEditorModel(workspaceId: entry?.workspaceId ?? 0, original: entry))
@@ -53,6 +58,9 @@ struct EntryEditorView: View {
                 if let err = editor.validate() {
                     Section { Label(err.localizedDescription, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
                 }
+                if attemptedSave && needsProject {
+                    Section { Text(TimerActions.projectRequiredMessage).foregroundStyle(.red) }
+                }
                 if editor.isEditing {
                     Section {
                         Button("Delete entry", role: .destructive) { confirmDelete = true }
@@ -65,20 +73,24 @@ struct EntryEditorView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(editor.validate() != nil).accessibilityIdentifier("saveEntry") }
             }
-            .sheet(isPresented: $showProjects) { ProjectPicker(projectId: $editor.draft.projectId) }
-            .sheet(isPresented: $showTags) { TagPicker(tagIds: $editor.draft.tagIds) }
+            .sheet(isPresented: $showProjects) { ProjectPicker(projectId: $editor.draft.projectId, workspaceId: editor.original?.workspaceId) }
+            .sheet(isPresented: $showTags) { TagPicker(tagIds: $editor.draft.tagIds, workspaceId: editor.original?.workspaceId) }
             .confirmationDialog("Delete this entry?", isPresented: $confirmDelete, titleVisibility: .visible) {
-                Button("Delete", role: .destructive) { if let o = editor.original { model.deleteEntry(o) }; dismiss() }
+                Button("Delete", role: .destructive) {
+                    if let original = editor.original, model.deleteEntry(original) { dismiss() }
+                }
             }
             .onAppear { editor.workspaceId = editor.original?.workspaceId ?? model.workspaceId ?? 0 }
         }
     }
 
     private func save() {
+        attemptedSave = true
+        guard !needsProject else { return }
         if let o = editor.original {
-            if let p = editor.patch() { model.updateEntry(o, patch: p) }
+            if let p = editor.patch(), !model.updateEntry(o, patch: p) { return }
         } else {
-            model.createEntry(editor.newEntry())
+            guard model.createEntry(editor.newEntry()) else { return }
         }
         dismiss()
     }

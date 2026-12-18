@@ -7,6 +7,7 @@ final class AppCommands {
     var openWorkspace: () -> Void = {}
     var openSettings: () -> Void = {}
     var openManualEntry: (TTTimeEntry?) -> Void = { _ in }
+    var openCalendarEntry: (String, Date, Date) -> Void = { _, _, _ in }
     var openTimeline: () -> Void = {}
     var openWebApp: () -> Void = {}
     var checkForUpdates: () -> Void = {}

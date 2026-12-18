@@ -47,7 +47,7 @@ class FakeApi : TimeTrackerApi {
         gate("entries"); return serverEntries.filter { it.start >= from && it.start < to }.sortedByDescending { it.start }
     }
 
-    override suspend fun createEntry(n: NewEntry): TimeEntry {
+    override suspend fun createEntry(n: NewEntry, receipt: OfflineCreateReceipt?): TimeEntry {
         gate("create:${n.description}")
         // Starting a timer stops the running one at the new start, like the real server.
         serverEntries.replaceAll { if (it.isRunning) it.copy(stop = n.start) else it }

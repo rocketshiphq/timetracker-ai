@@ -18,6 +18,7 @@ enum SyncState: Equatable {
 
 /// Everything persisted so the app opens instantly (and offline) with the last known data.
 struct CachedState: Codable {
+    var owner: String?
     var user: TTUser?
     var workspaceId: Int?
     var entries: [TTTimeEntry] = []
@@ -48,9 +49,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var serverURL: URL?
     @Published var needsReconnect = false
     @Published var message: String?
+    @Published var timerDraft = EntryDraft()
+    @Published var choosingTimerProject = false
+    @Published private(set) var hasHeldOfflineChanges = false
 
     let credentialStore: CredentialStore
-    private(set) var queue: OfflineQueue
+    let queue: OfflineQueue
     private let transport: HTTPTransport
     let defaults: UserDefaults
     private let notifier: NotificationScheduling
@@ -58,18 +62,23 @@ final class AppModel: ObservableObject {
     private let cacheURL: URL?
     private let clock: () -> Date
     private var client: APIClient?
+    private var activeCredentials: Credentials?
+    private var connectionGeneration = 0
+    private var connectionAttempt = 0
     private var refreshTask: Task<Void, Never>?
     private var resyncRequested = false
     private var flushing = false
+    private var queueAuthorized = true
     private var lastSince = 0
     private var streamTask: Task<Void, Never>?
+    private var hasRefreshedEntries = false
     private(set) var loadedFloor: Date
     private let reachability = Reachability()
     private var trackedRunning: Bool?
 
     init(credentials: CredentialStore = KeychainCredentialStore(),
          transport: HTTPTransport = URLSessionTransport(),
-         queue: OfflineQueue = OfflineQueue(fileURL: AppGroup.queueURL),
+         queue: OfflineQueue = OfflineQueue(fileURL: AppGroup.queueURL, shared: true, accountScoped: true),
          defaults: UserDefaults = AppGroup.defaults,
          notifier: NotificationScheduling? = nil,
          activities: ActivityManaging? = nil,
@@ -85,12 +94,16 @@ final class AppModel: ObservableObject {
         self.cacheURL = cacheURL
         self.clock = clock
         self.loadedFloor = Calendar.current.startOfDay(for: clock().addingTimeInterval(-35 * 86400))
-        pendingCount = queue.count
         loadCache()
         if let c = credentials.load() {
+            activeCredentials = c
             client = APIClient(baseURL: c.baseURL, token: c.token, transport: transport)
             serverURL = c.baseURL
-            syncState = pendingCount > 0 ? .offline : .synced
+            queueAuthorized = queue.authorize(owner: SharedStore.owner(for: c))
+            hasHeldOfflineChanges = queue.hasHeldChanges
+            pendingCount = queue.count
+            syncState = queueAuthorized ? (pendingCount > 0 ? .offline : .synced) : .failed(TimerActions.heldQueueMessage)
+            if queueAuthorized { restoreQueuedTimers() }
         }
         if monitorNetwork {
             reachability.onChange = { [weak self] ok in
@@ -102,12 +115,7 @@ final class AppModel: ObservableObject {
             reachability.start()
         }
         TimerActions.appHandler = { [weak self] cmd in
-            guard let self else { return }
-            switch cmd {
-            case .stop: self.stopTimer()
-            case .startLast: self.startLast()
-            }
-            await self.refresh()
+            await self?.performTimerCommand(cmd)
         }
         publishDerived()
     }
@@ -128,12 +136,32 @@ final class AppModel: ObservableObject {
 
     /// Validates the token against the server, then stores it. Throws a user-presentable error.
     func connect(baseURL: URL, token: String) async throws {
+        connectionAttempt += 1
+        let attempt = connectionAttempt
         let candidate = APIClient(baseURL: baseURL, token: token, transport: transport)
         let session = try await candidate.session()
-        guard credentialStore.save(Credentials(baseURL: baseURL, token: token)) else {
-            throw APIError.http(status: 0, message: "Couldn't save the token to the Keychain.")
+        guard connectionAttempt == attempt else { return }
+        let credentials = Credentials(baseURL: baseURL, token: token)
+        let sameAccount = serverURL == baseURL &&
+            (user.map { $0.id == session.user.id } ?? (activeCredentials == credentials))
+        guard queue.changeConnection(keepingQueue: sameAccount, owner: SharedStore.owner(for: credentials), committing: {
+            let snapshot = SharedStore.load(defaults: defaults, queueURL: queue.fileURL)
+            if (!sameAccount || activeCredentials != credentials) &&
+                !SharedStore.save(.empty, defaults: defaults, queueURL: queue.fileURL) { return false }
+            guard credentialStore.save(credentials) else {
+                SharedStore.save(snapshot, defaults: defaults, queueURL: queue.fileURL)
+                return false
+            }
+            return true
+        }) else {
+            throw APIError.http(status: 0, message: "Could not connect. Sync or resolve pending time changes before switching accounts.")
         }
-        resetData()
+        connectionGeneration += 1
+        queueAuthorized = true
+        hasHeldOfflineChanges = queue.hasHeldChanges
+        stopStreaming()
+        if !sameAccount { resetData() }
+        activeCredentials = credentials
         client = candidate
         serverURL = baseURL
         user = session.user
@@ -146,9 +174,19 @@ final class AppModel: ObservableObject {
     }
 
     func disconnect() {
+        connectionAttempt += 1
+        guard queue.changeConnection(keepingQueue: false, committing: {
+            guard SharedStore.save(.empty, defaults: defaults, queueURL: queue.fileURL) else { return false }
+            credentialStore.clear()
+            return true
+        }) else {
+            message = "Sync or resolve pending time changes before disconnecting."
+            return
+        }
+        connectionGeneration += 1
         stopStreaming()
-        credentialStore.clear()
         client = nil
+        activeCredentials = nil
         resetData()
         serverURL = nil
         syncState = .notConnected
@@ -158,7 +196,12 @@ final class AppModel: ObservableObject {
     }
 
     private func resetData() {
-        queue.clear(); pendingCount = 0
+        pendingCount = 0
+        hasRefreshedEntries = false
+        lastSince = 0
+        loadedFloor = Calendar.current.startOfDay(for: clock().addingTimeInterval(-35 * 86400))
+        timerDraft = EntryDraft()
+        choosingTimerProject = false
         user = nil; workspaceId = nil; entries = []; projects = []; clients = []; tags = []
         favorites = []; prefs = [:]; reminderStatus = nil; webBaseURL = nil
         if let cacheURL { try? FileManager.default.removeItem(at: cacheURL) }
@@ -190,9 +233,17 @@ final class AppModel: ObservableObject {
     }
 
     private func refreshOnce() async {
-        guard let client else { return }
+        guard let client, let credentials = activeCredentials, credentialStore.load() == credentials else { return }
+        let generation = connectionGeneration
+        queueAuthorized = queue.authorize(owner: SharedStore.owner(for: credentials))
+        hasHeldOfflineChanges = queue.hasHeldChanges
+        pendingCount = queue.count
         syncState = .syncing
-        if !queue.isEmpty, !(await flush()) { return }
+        if queueAuthorized {
+            restoreQueuedTimers()
+            if !queue.isEmpty, !(await flush()) { return }
+        }
+        guard generation == connectionGeneration else { return }
         let started = clock()
         let from = loadedFloor
         do {
@@ -202,19 +253,31 @@ final class AppModel: ObservableObject {
             async let tags = client.tags()
             async let fetched = client.entries(from: from, to: started.addingTimeInterval(86400))
             async let current = client.currentEntry()
+            async let favoriteResponse = try? client.favorites()
+            async let preferenceResponse = try? client.preferences()
+            async let reminderResponse = try? client.reminderStatus()
             let (s, p, c, t, f, cur) = try await (session, projects, clients, tags, fetched, current)
+            let (newFavorites, newPreferences, newReminder) = await (favoriteResponse, preferenceResponse, reminderResponse)
+            guard generation == connectionGeneration, credentialStore.load() == credentials else { return }
+            guard user == nil || user?.id == s.user.id else {
+                syncState = .failed(TimerActions.heldQueueMessage)
+                needsReconnect = true
+                return
+            }
             user = s.user
             workspaceId = s.user.defaultWorkspaceId ?? s.workspaces.first?.id
             webBaseURL = s.webBaseUrl.flatMap(URL.init(string:)) ?? webBaseURL
             self.projects = p; self.clients = c; self.tags = t
             mergeFetched(f + (cur.map { [$0] } ?? []), from: from)
+            hasRefreshedEntries = true
             lastSince = Int(started.timeIntervalSince1970) - 5
-            favorites = (try? await client.favorites()) ?? favorites
-            prefs = (try? await client.preferences()) ?? prefs
-            reminderStatus = try? await client.reminderStatus()
-            syncState = .synced
+            favorites = newFavorites ?? favorites
+            prefs = newPreferences ?? prefs
+            reminderStatus = newReminder
+            syncState = queueAuthorized ? .synced : .failed(TimerActions.heldQueueMessage)
             needsReconnect = false
         } catch {
+            guard generation == connectionGeneration else { return }
             handle(error)
         }
         publishDerived()
@@ -224,22 +287,22 @@ final class AppModel: ObservableObject {
     /// Loads an older range (week view navigation) without disturbing newer data.
     func loadRange(from: Date, to: Date) async {
         guard let client, from < loadedFloor else { return }
+        let generation = connectionGeneration
         do {
             let f = try await client.entries(from: from, to: to)
+            guard generation == connectionGeneration else { return }
             loadedFloor = Calendar.current.startOfDay(for: from)
             mergeFetched(f, from: from, replaceNewer: false)
             publishDerived()
-        } catch { handle(error) }
+        } catch { if generation == connectionGeneration { handle(error) } }
     }
 
     private func mergeFetched(_ fetched: [TTTimeEntry], from: Date, replaceNewer: Bool = true) {
         var byId: [Int: TTTimeEntry] = [:]
-        // Local placeholders survive only while their create is still waiting in the queue.
-        let unsent = Set(queue.pending.compactMap { item -> Int? in if case .create(let t, _) = item.op { return t }; return nil })
-        for e in entries where e.isLocalOnly ? unsent.contains(e.id) : (replaceNewer ? e.start < from : true) { byId[e.id] = e }
+        for e in entries where !e.isLocalOnly && (!replaceNewer || e.start < from) { byId[e.id] = e }
         for e in fetched where !e.isDeleted { byId[e.id] = e }
-        // An entry that ran in the fetched window but is no longer reported (deleted elsewhere) disappears.
-        entries = byId.values.sorted { $0.start > $1.start }
+        // An entry missing from the fetched window disappears unless a pending change recreates it.
+        entries = projectedEntries(over: Array(byId.values))
     }
 
     private func handle(_ error: Error) {
@@ -256,12 +319,38 @@ final class AppModel: ObservableObject {
     /// Returns true when the queue is empty afterwards.
     @discardableResult
     func flush() async -> Bool {
-        guard let client else { return false }
+        guard let client, let credentials = activeCredentials, credentialStore.load() == credentials,
+              queue.authorize(owner: SharedStore.owner(for: credentials)) else { return false }
         guard !flushing else { return queue.isEmpty }
+        let generation = connectionGeneration
         flushing = true
         defer { flushing = false }
-        let outcome = await queue.replay(using: APIQueueExecutor(client: client))
+        let session: TTSession
+        do {
+            session = try await client.session()
+        } catch {
+            guard generation == connectionGeneration, credentialStore.load() == credentials else { return false }
+            pendingCount = queue.count
+            restoreQueuedTimers()
+            handle(error)
+            publishDerived()
+            return false
+        }
+        guard generation == connectionGeneration, credentialStore.load() == credentials else { return false }
+        guard user == nil || user?.id == session.user.id else {
+            syncState = .failed(TimerActions.heldQueueMessage)
+            return false
+        }
+        let outcome = await queue.replay(using: APIQueueExecutor(client: client, replayUserId: session.user.id),
+                                         workspaces: Set(session.workspaces.map(\.id)),
+                                         when: { self.credentialStore.load() == credentials })
+        guard generation == connectionGeneration, credentialStore.load() == credentials else { return false }
         pendingCount = queue.count
+        let projected = projectedEntries(over: entries)
+        if projected != entries {
+            entries = projected
+            publishDerived()
+        }
         switch outcome {
         case .empty, .synced: return true
         case .offline: syncState = .offline; return false
@@ -274,21 +363,41 @@ final class AppModel: ObservableObject {
 
     /// Drops the change the queue is stuck on (after a permanent server error) and carries on.
     func discardBlockedChange() {
-        queue.dropFirst()
+        guard !flushing, let credentials = activeCredentials, credentialStore.load() == credentials,
+              queue.authorize(owner: SharedStore.owner(for: credentials)),
+              let first = queue.pending.first,
+              queue.dropFirst(expectedId: first.id) else { return }
         pendingCount = queue.count
+        restoreQueuedTimers()
+        publishDerived()
         Task { await refresh() }
     }
 
     func reloadQueueFromDisk() {
-        guard let url = queue.fileURL, !flushing else { return }
-        queue = OfflineQueue(fileURL: url)
+        guard let credentials = activeCredentials, credentialStore.load() == credentials, !flushing else { return }
+        queue.reload()
+        queueAuthorized = queue.authorize(owner: SharedStore.owner(for: credentials))
+        hasHeldOfflineChanges = queue.hasHeldChanges
         pendingCount = queue.count
+        let previous = entries
+        restoreQueuedTimers()
+        if entries != previous { publishDerived() }
     }
 
     private func queued() {
         pendingCount = queue.count
         publishDerived()
         Task { await refresh() }
+    }
+
+    private func restoreQueuedTimers() {
+        entries = projectedEntries(over: entries)
+    }
+
+    private func projectedEntries(over cached: [TTTimeEntry]) -> [TTTimeEntry] {
+        let projected = queueAuthorized ? queue.projectedEntries(over: cached, userId: user?.id) : []
+        if queueAuthorized && !queue.unreadable { return projected }
+        return cached.filter { !$0.isLocalOnly }.sorted { $0.start > $1.start }
     }
 
     // MARK: live updates (SSE)
@@ -301,16 +410,19 @@ final class AppModel: ObservableObject {
     func stopStreaming() { streamTask?.cancel(); streamTask = nil }
 
     private func streamLoop() async {
+        let generation = connectionGeneration
         var backoff = 2.0
-        while !Task.isCancelled {
+        while generation == connectionGeneration && !Task.isCancelled {
             guard let client else { return }
             do {
                 for try await batch in client.streamEntries(since: lastSince) {
+                    guard generation == connectionGeneration, !Task.isCancelled else { return }
                     backoff = 2
                     lastSince = Int(clock().timeIntervalSince1970) - 2
                     applyRemote(batch)
                 }
             } catch APIError.unauthorized {
+                guard generation == connectionGeneration, !Task.isCancelled else { return }
                 needsReconnect = true; streamTask = nil; return
             } catch {}
             try? await Task.sleep(for: .seconds(backoff))
@@ -331,39 +443,148 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func startTimer(_ draft: EntryDraft, at start: Date? = nil) -> TTTimeEntry? {
-        guard let ws = workspaceId else { return nil }
+        guard let ws = workspaceId, let projectId = requireTimerProject(draft) else { return nil }
+        return localTimerCommand {
+            startTimer(draft, workspaceId: ws, projectId: projectId, at: start)
+        }
+    }
+
+    private func localTimerCommand<T>(_ action: () -> T?) -> T? {
+        let result: T?? = queue.withLocalTimerCommand {
+            guard let credentials = activeCredentials, credentialStore.load() == credentials else { return nil }
+            let snapshot = SharedStore.load(defaults: defaults, queueURL: queue.fileURL)
+            restoreQueuedTimers()
+            // A widget may already have synced and emptied the queue while the app was asleep.
+            if snapshot.owner == SharedStore.owner(for: credentials),
+               snapshot.running.map({ queue.resolve($0.id) }) != running.map({ queue.resolve($0.id) }) {
+                message = "Timer changed on another screen. Refreshing, please try again."
+                Task { await refresh() }
+                return nil
+            }
+            return action()
+        }
+        guard let result else {
+            message = "Another timer action is in progress. Please try again."
+            return nil
+        }
+        return result
+    }
+
+    func recordingProjects(in workspace: Int?) -> [TTProject] {
+        projects.filter { $0.active != false && ($0.workspaceId == nil || $0.workspaceId == workspace) }
+    }
+
+    private func canRecord(_ id: Int?, in workspace: Int?) -> Bool {
+        guard let id, id > 0, let project = project(id) else { return false }
+        return project.active != false && (project.workspaceId == nil || project.workspaceId == workspace)
+    }
+
+    private func requireTimerProject(_ draft: EntryDraft) -> Int? {
+        guard let projectId = draft.projectId, canRecord(projectId, in: workspaceId) else {
+            timerDraft = draft
+            choosingTimerProject = true
+            message = TimerActions.projectRequiredMessage
+            return nil
+        }
+        return projectId
+    }
+
+    private func startTimer(_ draft: EntryDraft, workspaceId: Int, projectId: Int, at start: Date?) -> TTTimeEntry? {
+        guard draft.tagIds.allSatisfy({ id in
+            tags.contains { $0.id == id && ($0.workspaceId == nil || $0.workspaceId == workspaceId) }
+        }) else {
+            timerDraft = draft
+            message = "Not recorded. Choose tags from this workspace and try again."
+            return nil
+        }
         let now = start ?? clock()
-        if let r = running { stopLocally(r, at: now) }
-        let temp = queue.allocateTempId()
-        let new = NewEntry(workspaceId: ws, description: draft.description, projectId: draft.projectId,
+        let previous = running
+        guard let temp = queue.reserveTempId() else {
+            message = TimerActions.saveFailureMessage
+            return nil
+        }
+        let new = NewEntry(workspaceId: workspaceId, description: draft.description, projectId: projectId,
                            tagIds: draft.tagIds, billable: draft.billable, start: now)
-        queue.enqueue(.create(tempId: temp, entry: new))
-        let e = TTTimeEntry(id: temp, workspaceId: ws, projectId: draft.projectId, billable: draft.billable, start: now,
+        var operations: [QueuedOperation] = []
+        if let previous {
+            let stop = max(now, previous.start.addingTimeInterval(1))
+            operations.append(.stop(id: previous.id, workspaceId: previous.workspaceId, at: stop))
+        }
+        operations.append(.create(tempId: temp, entry: new))
+        guard saveOperations(operations, now: now) else {
+            message = TimerActions.saveFailureMessage
+            return nil
+        }
+        if let previous { stopLocally(previous, at: now) }
+        let e = TTTimeEntry(id: temp, workspaceId: workspaceId, projectId: projectId, billable: draft.billable, start: now,
                             description: draft.description, tagIds: draft.tagIds, userId: user?.id)
         entries.insert(e, at: 0)
+        choosingTimerProject = false
         queued()
         return e
     }
 
-    func startLast() {
-        guard running == nil, let l = entries.first(where: { !$0.isRunning && !$0.isDeleted }) else { return }
-        continueEntry(l)
+    func performTimerCommand(_ command: TimerCommand) async -> TimerActionResult {
+        await queue.withTimerCommand { [self] in
+            await applyTimerCommand(command)
+        } ?? .busy
     }
 
-    func continueEntry(_ e: TTTimeEntry) {
-        startTimer(EntryDraft(description: e.description, projectId: e.projectId, tagIds: e.tagIds, billable: e.billable))
+    private func applyTimerCommand(_ command: TimerCommand) async -> TimerActionResult {
+        guard let credentials = activeCredentials, credentialStore.load() == credentials else { return .unavailable }
+        guard queue.authorize(owner: SharedStore.owner(for: credentials)) else { return .queueHeld }
+        reloadQueueFromDisk()
+        let sharedSnapshot = SharedStore.load(defaults: defaults, queueURL: queue.fileURL)
+        let target: Int
+        switch command {
+        case .startLast:
+            let sharedTimer = sharedSnapshot.owner == SharedStore.owner(for: credentials) ? sharedSnapshot.running : nil
+            guard running == nil, sharedTimer == nil else { return .alreadyRunning }
+            guard let ws = workspaceId else { return .unavailable }
+            guard let last = entries.first(where: { !$0.isRunning && !$0.isDeleted }) else { return .noPreviousEntry }
+            let draft = timerDraft(from: last)
+            guard let projectId = requireTimerProject(draft) else { return .projectRequired }
+            guard let started = startTimer(draft, workspaceId: ws, projectId: projectId, at: nil) else { return .saveFailed }
+            target = started.id
+        case .stop:
+            guard let current = running else { return .noRunningTimer }
+            guard stopCurrentTimer(at: nil) else { return .saveFailed }
+            target = current.id
+        }
+        await refresh()
+        guard credentialStore.load() == credentials else { return .unavailable }
+        return TimerActions.result(command, target: target, queue: queue, blocked: hasBlockedQueue)
+    }
+
+    @discardableResult
+    func continueEntry(_ e: TTTimeEntry) -> TTTimeEntry? {
+        startTimer(timerDraft(from: e))
+    }
+
+    private func timerDraft(from entry: TTTimeEntry) -> EntryDraft {
+        EntryDraft(description: entry.description, projectId: entry.projectId, tagIds: entry.tagIds, billable: entry.billable)
     }
 
     func startFavorite(_ f: TTFavorite) {
         startTimer(EntryDraft(description: f.description ?? "", projectId: f.projectId, tagIds: f.tagIds ?? [], billable: f.billable ?? false))
     }
 
-    func stopTimer(at: Date? = nil) {
-        guard let r = running else { return }
+    @discardableResult
+    func stopTimer(at: Date? = nil) -> Bool {
+        localTimerCommand { stopCurrentTimer(at: at) } ?? false
+    }
+
+    private func stopCurrentTimer(at: Date?) -> Bool {
+        guard let r = running else { return false }
         let when = at ?? clock()
-        stopLocally(r, at: when)
-        queue.enqueue(.stop(id: r.id, workspaceId: r.workspaceId, at: when))
+        let stop = max(when, r.start.addingTimeInterval(1))
+        guard saveOperations([.stop(id: r.id, workspaceId: r.workspaceId, at: stop)], now: when) else {
+            message = TimerActions.saveFailureMessage
+            return false
+        }
+        stopLocally(r, at: stop)
         queued()
+        return true
     }
 
     private func stopLocally(_ r: TTTimeEntry, at: Date) {
@@ -371,43 +592,72 @@ final class AppModel: ObservableObject {
         entries[i] = EntryPatch(stop: max(at, r.start.addingTimeInterval(1))).apply(to: entries[i])
     }
 
-    func createEntry(_ new: NewEntry) {
-        guard let ws = workspaceId else { return }
-        let temp = queue.allocateTempId()
+    @discardableResult
+    func createEntry(_ new: NewEntry) -> Bool {
+        guard let ws = workspaceId, canRecord(new.projectId, in: ws) else { return false }
+        guard let temp = queue.reserveTempId() else {
+            message = "Couldn’t save the time entry on this device. Try again."
+            return false
+        }
         var n = new; n.workspaceId = ws
-        queue.enqueue(.create(tempId: temp, entry: n))
+        guard saveEntryChange(.create(tempId: temp, entry: n)) else { return false }
         entries.insert(TTTimeEntry(id: temp, workspaceId: ws, projectId: n.projectId, billable: n.billable, start: n.start,
                                    stop: n.stop, description: n.description, tagIds: n.tagIds, userId: user?.id), at: 0)
         entries.sort { $0.start > $1.start }
         queued()
+        return true
     }
 
-    func updateEntry(_ e: TTTimeEntry, patch: EntryPatch) {
-        guard !patch.isEmpty, let i = entries.firstIndex(where: { $0.id == e.id }) else { return }
+    @discardableResult
+    func updateEntry(_ e: TTTimeEntry, patch: EntryPatch) -> Bool {
+        guard !patch.isEmpty else { return true }
+        guard let i = entries.firstIndex(where: { $0.id == e.id }),
+              entries[i].projectId == nil || !patch.clearProject,
+              patch.projectId.map({ canRecord($0, in: e.workspaceId) }) ?? true else { return false }
         // `_base` = what the server had for the fields we change, so a newer remote edit of another field survives.
         let withBase = e.isLocalOnly ? patch : patch.recordingBase(from: entries[i])
+        guard saveEntryChange(.update(id: e.id, workspaceId: e.workspaceId, patch: withBase)) else { return false }
         entries[i] = patch.apply(to: entries[i])
         entries.sort { $0.start > $1.start }
-        queue.enqueue(.update(id: e.id, workspaceId: e.workspaceId, patch: withBase))
         queued()
+        return true
     }
 
-    func deleteEntry(_ e: TTTimeEntry) {
+    @discardableResult
+    func deleteEntry(_ e: TTTimeEntry) -> Bool {
+        guard saveEntryChange(.delete(id: e.id, workspaceId: e.workspaceId)) else { return false }
         entries.removeAll { $0.id == e.id }
-        queue.enqueue(.delete(id: e.id, workspaceId: e.workspaceId))
         queued()
+        return true
+    }
+
+    private func saveEntryChange(_ operation: QueuedOperation) -> Bool {
+        if saveOperations([operation], now: clock()) { return true }
+        message = "The time entry change could not be saved on this device."
+        return false
+    }
+
+    private func saveOperations(_ operations: [QueuedOperation], now: Date) -> Bool {
+        guard queueAuthorized, let credentials = activeCredentials else { return false }
+        return queue.saveOperations(operations, now: now, when: { self.credentialStore.load() == credentials })
     }
 
     // MARK: favourites
 
     func toggleFavorite(for e: TTTimeEntry) async {
         guard let client, let ws = workspaceId else { return }
+        let generation = connectionGeneration
         do {
             if let f = favorite(matching: e) { try await client.removeFavorite(id: f.favoriteId) }
             else { try await client.addFavorite(workspaceId: ws, from: e) }
-            favorites = try await client.favorites()
+            let response = try await client.favorites()
+            guard generation == connectionGeneration else { return }
+            favorites = response
             saveCache()
-        } catch { message = (error as? LocalizedError)?.errorDescription ?? "Couldn't update favourites while offline." }
+        } catch {
+            guard generation == connectionGeneration else { return }
+            message = (error as? LocalizedError)?.errorDescription ?? "Couldn't update favourites while offline."
+        }
     }
 
     func favorite(matching e: TTTimeEntry) -> TTFavorite? {
@@ -418,8 +668,16 @@ final class AppModel: ObservableObject {
 
     func savePreferences(_ changes: PreferencesDict) async {
         guard let client else { return }
+        let generation = connectionGeneration
         for (k, v) in changes { prefs[k] = v }
-        do { prefs = try await client.savePreferences(changes) } catch { message = "Couldn't save settings: \(error.localizedDescription)" }
+        do {
+            let response = try await client.savePreferences(changes)
+            guard generation == connectionGeneration else { return }
+            prefs = response
+        } catch {
+            guard generation == connectionGeneration else { return }
+            message = "Couldn't save settings: \(error.localizedDescription)"
+        }
         publishDerived()
     }
 
@@ -428,7 +686,12 @@ final class AppModel: ObservableObject {
     func publishDerived() {
         entries.sort { $0.start > $1.start }
         let now = clock()
-        var snap = SharedStore.load(defaults: defaults)
+        let previous = SharedStore.load(defaults: defaults, queueURL: queue.fileURL)
+        guard activeCredentials == credentialStore.load() else { return }
+        let account = activeCredentials.map(SharedStore.owner(for:))
+        var snap = previous.owner == account ? previous : .empty
+        snap.owner = account
+        snap.userId = user?.id
         snap.connected = client != nil
         let day = Calendar.current.startOfDay(for: now)
         snap.dayStart = day
@@ -437,16 +700,19 @@ final class AppModel: ObservableObject {
             let p = project(r.projectId)
             snap.running = .init(id: r.id, workspaceId: r.workspaceId, description: r.description,
                                  projectName: p?.name, projectColor: p?.color, start: r.start)
-        } else { snap.running = nil }
+        } else if hasRefreshedEntries || !queue.isEmpty { snap.running = nil }
         if let l = entries.first(where: { !$0.isRunning && !$0.isDeleted }) ?? running {
             let p = project(l.projectId)
             snap.last = .init(workspaceId: l.workspaceId, description: l.description, projectId: l.projectId,
-                              projectName: p?.name, projectColor: p?.color, tagIds: l.tagIds, billable: l.billable)
+                              projectName: p?.name, projectColor: p?.color, tagIds: l.tagIds, billable: l.billable,
+                              canRestart: canRecord(l.projectId, in: l.workspaceId) && l.tagIds.allSatisfy { id in
+                                  tags.contains { $0.id == id && ($0.workspaceId == nil || $0.workspaceId == l.workspaceId) }
+                              })
         }
         snap.updatedAt = now
         if client == nil { snap = TimerSnapshot() }
-        if snap != SharedStore.load(defaults: defaults) {
-            SharedStore.save(snap, defaults: defaults)
+        if snap != previous {
+            SharedStore.save(snap, defaults: defaults, queueURL: queue.fileURL)
             WidgetCenter.shared.reloadAllTimelines()
         }
         activities.sync(running: client == nil ? nil : snap.running)
@@ -476,8 +742,8 @@ final class AppModel: ObservableObject {
     }
 
     private func saveCache() {
-        guard let cacheURL else { return }
-        let c = CachedState(user: user, workspaceId: workspaceId,
+        guard let cacheURL, let credentials = activeCredentials, credentialStore.load() == credentials else { return }
+        let c = CachedState(owner: SharedStore.owner(for: credentials), user: user, workspaceId: workspaceId,
                             entries: Array(entries.filter { !$0.isLocalOnly }.prefix(600)), projects: projects,
                             clients: clients, tags: tags, favorites: favorites, prefs: prefs, webBaseURL: webBaseURL)
         if let data = try? JSONEncoder().encode(c) { try? data.write(to: cacheURL, options: .atomic) }
@@ -485,15 +751,9 @@ final class AppModel: ObservableObject {
 
     private func loadCache() {
         guard let cacheURL, let data = try? Data(contentsOf: cacheURL),
-              let c = try? JSONDecoder().decode(CachedState.self, from: data) else { return }
+              let c = try? JSONDecoder().decode(CachedState.self, from: data),
+              let credentials = credentialStore.load(), c.owner == SharedStore.owner(for: credentials) else { return }
         user = c.user; workspaceId = c.workspaceId; entries = c.entries; projects = c.projects
         clients = c.clients; tags = c.tags; favorites = c.favorites; prefs = c.prefs; webBaseURL = c.webBaseURL
-        // Re-apply unsent local changes (new entries) to the cached list.
-        for item in queue.pending {
-            if case .create(let temp, let n) = item.op {
-                entries.append(TTTimeEntry(id: temp, workspaceId: n.workspaceId, projectId: n.projectId, billable: n.billable,
-                                           start: n.start, stop: n.stop, description: n.description, tagIds: n.tagIds))
-            }
-        }
     }
 }

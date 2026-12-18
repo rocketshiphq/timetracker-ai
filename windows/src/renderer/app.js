@@ -42,6 +42,7 @@ function toast(msg) {
 
 // ---------- helpers
 const running = () => (S ? S.entries.find((e) => !e.stop) : null);
+const recordingProjects = (wid) => S.projects.filter((p) => p.active !== false && (p.workspace_id == null || p.workspace_id === wid));
 const project = (id) => (S ? S.projects.find((p) => p.id === id) : null);
 const tagName = (id) => { const t = S.tags.find((x) => x.id === id); return t ? t.name : null; };
 const clientName = (p) => { const c = p && S.clients.find((x) => x.id === p.client_id); return c ? c.name : ''; };
@@ -127,7 +128,7 @@ function bindTimerControls() {
   const src = draft;
   if (document.activeElement !== $('desc')) $('desc').value = src.description || '';
   const sel = $('proj');
-  const opts = [el('option', { value: '' }, 'No project'), ...S.projects.map((p) => el('option', { value: p.id }, p.name + (clientName(p) ? ` · ${clientName(p)}` : '')))];
+  const opts = [el('option', { value: '', disabled: true }, 'Choose a project'), ...recordingProjects(S.workspaceId).map((p) => el('option', { value: p.id }, p.name + (clientName(p) ? ` · ${clientName(p)}` : '')))];
   sel.replaceChildren(...opts);
   sel.value = src.project_id != null ? String(src.project_id) : '';
   const tagIds = src.tag_ids || [];
@@ -199,7 +200,7 @@ function renderPomodoro() {
       (p.phase === 'focus' || p.phase === 'onBreak') && left ? [' ', el('span', { class: 'mono' }, left)] : null,
       p.completed ? el('span', { class: 'muted small' }, `  · ${p.completed} done`) : null),
     el('span', { class: 'row' },
-      p.phase === 'idle' ? el('button', { class: 'btn small', onclick: () => run(() => tt.pomodoro('start')) }, 'Start Pomodoro')
+      p.phase === 'idle' ? el('button', { class: 'btn small', onclick: () => run(() => tt.pomodoro('start', draft.project_id)) }, 'Start Pomodoro')
         : [el('button', { class: 'btn small', onclick: () => run(() => tt.pomodoro('advance')) }, p.phase === 'focus' ? 'Skip to break' : 'Next'), el('button', { class: 'btn small', onclick: () => run(() => tt.pomodoro('stop')) }, 'End')]));
 }
 
@@ -455,7 +456,7 @@ function renderForm() {
   const sp = localParts(startMs), ep = localParts(stopMs);
   const f = {
     desc: el('input', { type: 'text', value: editing ? e.description : '', placeholder: 'Description' }),
-    proj: el('select', {}, el('option', { value: '' }, 'No project'), ...S.projects.map((p) => el('option', { value: p.id }, p.name))),
+    proj: el('select', {}, el('option', { value: '', disabled: true }, 'Choose a project'), ...recordingProjects(e?.workspace_id ?? S.workspaceId).map((p) => el('option', { value: p.id }, p.name))),
     date: el('input', { type: 'date', value: sp.date }),
     start: entryTimeInput(sp.time),
     end: entryTimeInput(ep.time),
@@ -482,7 +483,7 @@ function renderForm() {
   const submit = async () => {
     err.hidden = true;
     try {
-      const patch = { description: f.desc.value, project_id: f.proj.value ? Number(f.proj.value) : null, tag_ids: [...tagSel] };
+      const patch = { description: f.desc.value, project_id: f.proj.value ? Number(f.proj.value) : e?.project_id ?? null, tag_ids: [...tagSel] };
       const s = formStart();
       if (editing) {
         if (!isRun && (f.date.value !== sp.date || f.end.value !== ep.time)) {
@@ -757,6 +758,14 @@ function applyState(state) {
 tt.onState(applyState);
 tt.onPomodoro((p) => { if (S) { S.pomodoro = p; renderPomodoro(); } });
 tt.onNav((v) => { if (v === 'main' || v === 'settings') navigate(v); });
+tt.onTimerDraft((entry) => {
+  draft = { ...entry, project_id: null };
+  $('desc').value = draft.description || '';
+  parallelDraft = !!running();
+  render();
+  toast('Not recorded. Choose a project and try again.');
+  $('proj').focus();
+});
 setInterval(tickClock, 1000);
 setInterval(() => { if (S?.connected && calendarOpen && view === 'main' && running() && !$('timeline').contains(document.activeElement)) renderCalendar(); }, 60000);
 tt.state().then(applyState);

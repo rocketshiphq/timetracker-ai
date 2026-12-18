@@ -15,7 +15,7 @@ features:
   slash_commands:
     - command: /timer
       url: __API_BASE_URL__/tt/v1/slack/command
-      description: "start <task> [@project] | stop | status | today | link <token>"
+      description: "start <task> @project | stop | status | today | link <token>"
       usage_hint: "start Client call @Acme"
       should_escape: false
 oauth_config:

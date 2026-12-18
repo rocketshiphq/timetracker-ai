@@ -28,7 +28,7 @@ function render() {
   if (ev && !state.current && dismissedEvent !== ev.id) {
     host.append(h('div.banner.banner-info', { role: 'status' },
       h('div.grow', h('strong', `You're in "${ev.title}"`), h('span', `${fmtClockMs(Date.parse(ev.start))} - ${fmtClockMs(Date.parse(ev.end))}. Start tracking it?`)),
-      h('button.btn.btn-sm.btn-primary', { type: 'button', onclick: async () => { dismissedEvent = ev.id; await startWith({ description: ev.title }); render(); } }, 'Start tracking'),
+      h('button.btn.btn-sm.btn-primary', { type: 'button', onclick: async () => { if (await startWith({ description: ev.title })) dismissedEvent = ev.id; render(); } }, 'Start tracking'),
       h('button.btn.btn-sm.btn-ghost', { type: 'button', onclick: () => { dismissedEvent = ev.id; render(); } }, 'Dismiss')));
   }
   const b = reminderBanner(status);

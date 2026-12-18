@@ -83,10 +83,10 @@ fun formatDateTime(i: Instant, zone: ZoneId = ZoneId.systemDefault()): String = 
 
 /** Project picker grouped by client, with colours and a search box. */
 @Composable
-fun ProjectPickerDialog(state: RepoState, selected: Long?, onPick: (Long?) -> Unit, onDismiss: () -> Unit) {
+fun ProjectPickerDialog(state: RepoState, selected: Long?, onPick: (Long) -> Unit, onDismiss: () -> Unit) {
     var query by remember { mutableStateOf("") }
     val groups = remember(state.projects, state.clients, query) {
-        state.projects.filter { query.isBlank() || it.name.contains(query, true) }
+        state.projects.filter { it.active != false && (query.isBlank() || it.name.contains(query, true)) }
             .groupBy { state.clientName(it) ?: "" }
             .toSortedMap(compareBy<String> { it.isEmpty() }.thenBy { it.lowercase() })
     }
@@ -97,9 +97,6 @@ fun ProjectPickerDialog(state: RepoState, selected: Long?, onPick: (Long?) -> Un
             Column {
                 OutlinedTextField(query, { query = it }, singleLine = true, label = { Text("Search") }, modifier = Modifier.fillMaxWidth())
                 LazyColumn(Modifier.heightIn(max = 380.dp)) {
-                    item {
-                        PickerRow(null, "No project", Color.Gray, selected == null) { onPick(null) }
-                    }
                     groups.forEach { (client, projects) ->
                         item(key = "h-$client") {
                             Text(

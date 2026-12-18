@@ -22,11 +22,15 @@ struct ProjectDot: View {
 struct ProjectPicker: View {
     @ObservedObject var store: TrackerStore
     let selected: Int?
+    var workspaceId: Int? = nil
     let onSelect: (Int?) -> Void
     @State private var query = ""
 
     private var groups: [(client: String, projects: [TTProject])] {
-        let filtered = store.projects.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || (store.clientName($0) ?? "").localizedCaseInsensitiveContains(query) }
+        let filtered = store.projects.filter {
+            store.canRecord(in: $0, workspaceId: workspaceId ?? store.workspaceId) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) ||
+                (store.clientName($0) ?? "").localizedCaseInsensitiveContains(query))
+        }
         let dict = Dictionary(grouping: filtered) { store.clientName($0) ?? "" }
         return dict.keys.sorted { a, b in a.isEmpty ? false : (b.isEmpty ? true : a.localizedCaseInsensitiveCompare(b) == .orderedAscending) }
             .map { (client: $0, projects: dict[$0]!.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }) }
@@ -37,7 +41,6 @@ struct ProjectPicker: View {
             TextField("Search projects or clients", text: $query).textFieldStyle(.roundedBorder)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    row(nil, "No project", selected == nil)
                     ForEach(groups, id: \.client) { g in
                         if !g.client.isEmpty { Text(g.client).font(TrackerTypography.caption).foregroundStyle(.secondary).padding(.top, 6) }
                         else if groups.count > 1 { Text("No client").font(TrackerTypography.caption).foregroundStyle(.secondary).padding(.top, 6) }

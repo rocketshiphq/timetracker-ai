@@ -96,8 +96,8 @@ export async function getRecentEntries() {
   return api(`/api/v9/me/time_entries?start_date=${encodeURIComponent(start.toISOString())}&end_date=${encodeURIComponent(end.toISOString())}`);
 }
 
-export async function startEntry({ description = '', project_id = null, tag_ids = [], billable = false, start, stop } = {}) {
-  const wid = await getWorkspaceId();
+export async function startEntry({ description = '', project_id = null, tag_ids = [], billable = false, start, stop, workspace_id } = {}) {
+  const wid = workspace_id ?? await getWorkspaceId();
   const startIso = start || new Date().toISOString();
   const body = {
     created_with: 'time-tracker-extension',

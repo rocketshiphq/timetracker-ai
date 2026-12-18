@@ -4,7 +4,7 @@ import { h, popover, toast, toastError, icon, confirmDialog, dot } from './ui.js
 import { state, projectById } from './state.js';
 import { updateEntry, deleteEntry, restoreEntry, duplicateEntry, splitEntry, iso } from './data.js';
 import { isRunning, startMs, validateRange } from './entries.js';
-import { openProjectPicker, openTagPicker, projectChip, clockInput, clockToMs, msToClockText, msToDay } from './components.js';
+import { chooseRecordingProject, openProjectPicker, openTagPicker, projectChip, clockInput, clockToMs, msToClockText, msToDay } from './components.js';
 import { formatDuration, parseDuration } from './duration.js';
 import { fmtDur } from './fmt.js';
 import { addDays } from './time.js';
@@ -80,10 +80,22 @@ export function openTimeEditor(anchor, entry, onSaved) {
 }
 
 /** Undo toast for deletions: re-creates the entry. */
+export async function duplicateWithProject(entry) {
+  const projectId = entry.project_id || await chooseRecordingProject('Duplicate entry', entry.workspace_id);
+  if (!projectId) return null;
+  return duplicateEntry(entry.id, undefined, projectId);
+}
+
+export async function restoreWithProject(entry) {
+  const projectId = entry.project_id || await chooseRecordingProject('Restore entry');
+  if (projectId) return restoreEntry(entry, projectId);
+  return null;
+}
+
 export function deleteWithUndo(entry) {
   return deleteEntry(entry.id).then(() => {
     toast('Time entry deleted', { actionLabel: 'Undo', timeout: 8000, onAction: async () => {
-      try { await restoreEntry(entry); toast('Entry restored'); } catch (e) { toastError(e); }
+      try { if (await restoreWithProject(entry)) toast('Entry restored'); } catch (e) { toastError(e); }
     } });
   }).catch(toastError);
 }
@@ -98,7 +110,7 @@ export function openEntryEditor(anchor, entry, { onChange } = {}) {
     const saveDescription = () => save({ description: desc.value.trim() });
     desc.addEventListener('change', saveDescription);
     const description = descriptionAutocomplete(desc, { entry: () => e, onPick: saveDescription });
-    const projBtn = h('div.row', projectChip(e, { clickable: true, onclick: (ev) => openProjectPicker(ev.currentTarget, { selectedId: e.project_id, onPick: (p) => save({ project_id: p.project_id, task_id: p.task_id }) }) }));
+    const projBtn = h('div.row', projectChip(e, { clickable: true, onclick: (ev) => openProjectPicker(ev.currentTarget, { selectedId: e.project_id, allowNone: false, onPick: (p) => save({ project_id: p.project_id, task_id: p.task_id }) }) }));
     const tagNames = (e.tag_ids || []).map((id) => (state.tags.find((t) => t.id === id) || {}).name).filter(Boolean);
     const tagBtn = h('button.btn.btn-sm', { type: 'button', onclick: (ev) => openTagPicker(ev.currentTarget, { selected: e.tag_ids || [], onChange: (ids) => save({ tag_ids: ids }) }) }, icon('tag', 14), tagNames.length ? tagNames.join(', ') : 'Tags');
     const times = h('button.btn.btn-sm', { type: 'button', onclick: (ev) => openTimeEditor(ev.currentTarget, state_entry(), () => { render(); onChange && onChange(); }) },
@@ -109,7 +121,7 @@ export function openEntryEditor(anchor, entry, { onChange } = {}) {
       h('div.row', { style: { marginTop: '8px' } }, times, h('span.mono', isRunning(e) ? 'running' : fmtDur(e.duration))),
       h('div.row.entry-editor-actions',
         !isRunning(e) && h('button.btn.btn-sm.btn-primary', { type: 'button', onclick: () => { pop.close(); continueEntry(e); } }, icon('play', 14), 'Continue'),
-        !state.session?.guest && h('button.btn.btn-sm', { type: 'button', onclick: async () => { try { await duplicateEntry(e.id); toast('Duplicated'); pop.close(); onChange && onChange(); } catch (x) { toastError(x); } } }, icon('copy', 14), 'Duplicate'),
+        !state.session?.guest && h('button.btn.btn-sm', { type: 'button', onclick: async () => { try { if (!await duplicateWithProject(e)) return; toast('Duplicated'); pop.close(); onChange && onChange(); } catch (x) { toastError(x); } } }, icon('copy', 14), 'Duplicate'),
         !state.session?.guest && h('button.btn.btn-sm', { type: 'button', onclick: () => splitDialogFor(e, onChange, pop) }, icon('split', 14), 'Split'),
         h('button.btn.btn-sm', { type: 'button', onclick: () => { addFavorite(e); } }, icon('star', 14), 'Favourite'),
         !state.session?.guest && !isRunning(e) && h('button.btn.btn-sm', { type: 'button', onclick: () => { pop.close(); shareDialog(e); } }, icon('plus', 14), 'Share'),
@@ -155,7 +167,12 @@ export async function splitDialogFor(e, onChange, pop, selectedMs) {
     h('label.field', h('span.label', `Split at (${msToClockText(start)} - ${isRunning(e) ? 'now' : msToClockText(stop)})`), input), isRunning(e) && h('p.small.muted', 'The second part will keep running.'), err),
     actions: [{ label: 'Cancel', value: false }, { label: 'Split', value: true, primary: true, validate }] });
   if (!v) return;
-  try { await splitEntry(e.id, at); toast('Entry split'); pop && pop.close(); onChange && onChange(); } catch (x) { toastError(x); }
+  let projectId = e.project_id;
+  if (isRunning(e) && !projectId) {
+    projectId = await chooseRecordingProject('Continue timer', e.workspace_id);
+    if (!projectId) return;
+  }
+  try { await splitEntry(e.id, at, projectId); toast('Entry split'); pop && pop.close(); onChange && onChange(); } catch (x) { toastError(x); }
 }
 void projectById; void dot; void confirmDialog;
 

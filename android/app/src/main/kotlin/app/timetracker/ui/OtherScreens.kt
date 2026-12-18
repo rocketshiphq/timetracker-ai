@@ -2,6 +2,8 @@
 
 package app.timetracker.ui
 
+import app.timetracker.data.Favorite
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -133,6 +135,7 @@ fun WeekScreen(vm: MainViewModel, state: RepoState, onEdit: (TimeEntry) -> Unit)
 
 @Composable
 fun FavoritesScreen(vm: MainViewModel, state: RepoState) {
+    var pendingFavorite by remember { mutableStateOf<Favorite?>(null) }
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Text("Favourites", style = MaterialTheme.typography.headlineSmall)
         Text("Tap play to start a timer. Save an entry as a favourite from its edit sheet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -147,12 +150,21 @@ fun FavoritesScreen(vm: MainViewModel, state: RepoState) {
                         }
                     }
                     IconButton({ vm.removeFavorite(f.favoriteId) }) { Icon(Icons.Default.Delete, "Remove favourite") }
-                    IconButton({ vm.startFavorite(f) }) { Icon(Icons.Default.PlayArrow, "Start", tint = MaterialTheme.colorScheme.primary) }
+                    IconButton({ if (f.projectId != null) vm.startFavorite(f) else pendingFavorite = f }) {
+                        Icon(Icons.Default.PlayArrow, "Start", tint = MaterialTheme.colorScheme.primary)
+                    }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerHigh)
             }
             if (state.favorites.isEmpty()) item { Text("No favourites yet.", Modifier.padding(vertical = 24.dp)) }
         }
+    }
+    pendingFavorite?.let { favorite ->
+        ProjectPickerDialog(state, null, { projectId ->
+            if (vm.start(favorite.description.orEmpty(), projectId, favorite.tagIds.orEmpty(), favorite.billable ?: false)) {
+                pendingFavorite = null
+            }
+        }, { pendingFavorite = null })
     }
 }
 

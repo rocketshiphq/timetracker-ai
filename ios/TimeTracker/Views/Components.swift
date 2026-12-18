@@ -89,6 +89,9 @@ struct SyncBanner: View {
             } else if model.pendingCount > 0 {
                 banner("Syncing \(model.pendingCount) change\(model.pendingCount == 1 ? "" : "s")…", system: "arrow.triangle.2.circlepath", color: .blue)
             }
+            if model.hasHeldOfflineChanges {
+                banner(OfflineQueue.recoveryMessage, system: "tray.and.arrow.down", color: .orange)
+            }
         }
         .padding(.horizontal)
     }

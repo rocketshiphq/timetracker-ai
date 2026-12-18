@@ -390,9 +390,19 @@ class Controller extends EventEmitter {
 
   _sortEntries() { this.s.entries.sort((x, y) => Date.parse(y.start) - Date.parse(x.start)); }
 
+  _canRecord(entry) {
+    const id = entry.project_id;
+    const project = this.s.projects.find((p) => p.id === id);
+    return Number.isSafeInteger(id) && id > 0 && project?.active !== false &&
+      (project?.workspace_id == null || project.workspace_id === (entry.workspace_id || this.s.workspaceId));
+  }
+
   _create(entry) {
     const e = { ...entry, workspace_id: entry.workspace_id || this.s.workspaceId };
     this._requireWorkspace(e.workspace_id);
+    if (!this._canRecord(e)) {
+      throw new Error('Not recorded. Choose a project and try again.');
+    }
     const tempId = this.queue.allocateTempId();
     this.queue.enqueue({ type: 'create', tempId, entry: { workspace_id: e.workspace_id, description: e.description || '', project_id: e.project_id ?? null, task_id: e.task_id ?? null, tag_ids: e.tag_ids || [], tags: [], billable: !!e.billable, start: e.start, stop: e.stop || null } });
     this.s.entries.push(this._localEntry(tempId, e));
@@ -454,6 +464,9 @@ class Controller extends EventEmitter {
     const e = this.s.entries.find((x) => x.id === id);
     if (!e) return;
     this._requireWorkspace(e.workspace_id);
+    if (e.project_id && 'project_id' in patch && !patch.project_id) {
+      throw new Error('Not recorded. Choose a project and try again.');
+    }
     const server = this.serverById.get(id) || (id < 0 ? null : e);
     const eff = effectivePatch(e, patch);
     if (!Object.keys(eff).length) return;
@@ -491,6 +504,9 @@ class Controller extends EventEmitter {
 
   /** Apply the operations planned by planIdle (times in ms). */
   async applyIdlePlan(ops) {
+    if (ops.some((op) => op.op === 'create' && !this._canRecord(op.entry))) {
+      throw new Error('Timer still running. Assign a project before changing idle time.');
+    }
     try {
       for (const op of ops) {
         if (op.op === 'stop') this._stopLocal(op.id, new Date(op.at).toISOString());

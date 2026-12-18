@@ -1,14 +1,14 @@
 // Shared interactive components: project picker, tag picker, time editor.
-import { h, icon, popover, dot, toastError, textDialog } from './ui.js';
+import { h, icon, openDialog, popover, dot, toastError, textDialog } from './ui.js';
 import { state, projectById, clientById, emit, canCreateProjects, loadMeta } from './state.js';
-import { post } from './api.js';
+import { get, post } from './api.js';
 import { parseClock, tzParts, zonedToMs, parseDayKey, dayKey, formatClockHM } from './time.js';
 
 /**
  * Searchable project (and task) picker. onPick({project_id, task_id}) ; returns popover handle.
- * opts: initialQuery, onClose, noneLabel
+ * opts: initialQuery, onClose, allowNone
  */
-export function openProjectPicker(anchor, { selectedId = null, initialQuery = '', onPick, onClose } = {}) {
+export function openProjectPicker(anchor, { selectedId = null, initialQuery = '', allowNone = true, onPick, onClose } = {}) {
   const search = h('input.input', { type: 'search', placeholder: 'Search projects', 'aria-label': 'Search projects', value: initialQuery });
   const list = h('div.picker-list', { role: 'listbox', 'aria-label': 'Projects' });
   const create = canCreateProjects() ? h('button.picker-create', { type: 'button', onclick: async () => {
@@ -34,7 +34,7 @@ export function openProjectPicker(anchor, { selectedId = null, initialQuery = ''
   const render = () => {
     list.replaceChildren();
     const rows = [];
-    if (!search.value.trim()) {
+    if (allowNone && !search.value.trim()) {
       const none = h('button.picker-row', { type: 'button', role: 'option', onclick: () => choose(null) }, dot(null), h('span.muted', 'No project'));
       rows.push(none); list.append(none);
     }
@@ -70,6 +70,36 @@ export function openProjectPicker(anchor, { selectedId = null, initialQuery = ''
   render(); pop.place();
   search.focus();
   return pop;
+}
+
+export async function chooseRecordingProject(action, entryWorkspace) {
+  const wid = state.wid, userId = state.user?.id;
+  const target = entryWorkspace ?? wid;
+  let available = state.projects;
+  if (target !== wid) {
+    available = (await get('/api/v9/me/projects')).filter((p) => p.workspace_id === target);
+    if (wid !== state.wid || userId !== state.user?.id) return null;
+  }
+  const projects = available.filter((project) => project.active !== false && !project.template)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const select = h('select.input', { 'aria-label': 'Project', required: true },
+    h('option', { value: '' }, 'Choose a project'),
+    projects.map((project) => h('option', { value: project.id }, project.name)));
+  const error = h('p.err-text', { role: 'alert' });
+  const confirmed = await openDialog({
+    title: 'Choose a project',
+    body: h('div', select, error),
+    actions: [
+      { label: 'Cancel' },
+      { label: action, value: true, primary: true, validate: () => {
+        if (select.value) return true;
+        error.textContent = 'Not recorded. Choose a project and try again.';
+        select.focus();
+        return false;
+      } },
+    ],
+  });
+  return confirmed && state.wid === wid && state.user?.id === userId ? Number(select.value) : null;
 }
 
 /** Multi-select tag picker. Tags are available to members on their own entries. */

@@ -8,6 +8,7 @@ final class IntegrationTests: XCTestCase {
     var base: URL!
     var client: APIClient!
     var workspaceId = 0
+    var projectId = 0
     let tag = "TT-IT-\(UUID().uuidString.prefix(8))"
     var created: [Int] = []
 
@@ -23,6 +24,8 @@ final class IntegrationTests: XCTestCase {
         client = APIClient(baseURL: base, token: token)
         let session = try await client.session()
         workspaceId = session.user.defaultWorkspaceId ?? session.workspaces[0].id
+        let projects = try await client.projects()
+        projectId = try XCTUnwrap(projects.first { $0.workspaceId == workspaceId && $0.active != false }?.id)
         // Clean up only timers created by earlier runs of these tests.
         for entry in try await client.runningEntries() where entry.description.hasPrefix("TT-IT-") {
             try await client.deleteEntry(workspaceId: entry.workspaceId, id: entry.id)
@@ -48,9 +51,23 @@ final class IntegrationTests: XCTestCase {
         do { _ = try await bad.me(); XCTFail("expected failure") } catch { XCTAssertEqual(error as? APIError, .unauthorized) }
     }
 
+    func testScopedCreateReceiptReturnsTheRecordedEntryOnRetry() async throws {
+        let session = try await client.session()
+        let projectId = try await client.projects().first?.id
+        let entry = NewEntry(workspaceId: workspaceId, description: "\(tag) receipt", projectId: projectId,
+                             start: Date().addingTimeInterval(-120))
+        let operation = UUID()
+        let first = try await client.replayCreate(entry, operation: operation, userId: session.user.id)
+        created.append(first.id)
+        let second = try await client.replayCreate(entry, operation: operation, userId: session.user.id)
+        XCTAssertEqual(second.id, first.id)
+        let running = try await client.runningEntries()
+        XCTAssertEqual(running.filter { $0.description == entry.description }.count, 1)
+    }
+
     func testStartCurrentStopDelete() async throws {
         let start = Date().addingTimeInterval(-120)
-        let e = try await client.createEntry(NewEntry(workspaceId: workspaceId, description: "\(tag) timer", start: start))
+        let e = try await client.createEntry(NewEntry(workspaceId: workspaceId, description: "\(tag) timer", projectId: projectId, start: start))
         created.append(e.id)
         XCTAssertTrue(e.isRunning)
         let cur = try await client.currentEntry()
@@ -67,10 +84,10 @@ final class IntegrationTests: XCTestCase {
     }
 
     func testRunningTimersSyncAcrossClientsAndStopIndependently() async throws {
-        let a = try await client.createEntry(NewEntry(workspaceId: workspaceId, description: "\(tag) A", start: Date().addingTimeInterval(-600)))
+        let a = try await client.createEntry(NewEntry(workspaceId: workspaceId, description: "\(tag) A", projectId: projectId, start: Date().addingTimeInterval(-600)))
         created.append(a.id)
         let otherDevice = APIClient(baseURL: base, token: client.token)
-        let b = try await otherDevice.createEntry(NewEntry(workspaceId: workspaceId, description: "\(tag) B", start: Date().addingTimeInterval(-300)))
+        let b = try await otherDevice.createEntry(NewEntry(workspaceId: workspaceId, description: "\(tag) B", projectId: projectId, start: Date().addingTimeInterval(-300)))
         created.append(b.id)
         let cur = try await client.currentEntry()
         XCTAssertEqual(cur?.id, b.id)
@@ -86,7 +103,7 @@ final class IntegrationTests: XCTestCase {
         let start = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 / 60) * 60 - 1200)
         let cut = start.addingTimeInterval(7 * 60)
         for stop in [nil, Optional(start.addingTimeInterval(1200))] {
-            let entry = try await client.createEntry(NewEntry(workspaceId: workspaceId, description: tag,
+            let entry = try await client.createEntry(NewEntry(workspaceId: workspaceId, description: tag, projectId: projectId,
                                                               start: start, stop: stop))
             created.append(entry.id)
             let parts = try await client.splitEntry(workspaceId: workspaceId, id: entry.id, at: cut)
@@ -103,7 +120,7 @@ final class IntegrationTests: XCTestCase {
 
     func testManualBackdatedEntryUpdateDelete() async throws {
         let start = Calendar.current.date(byAdding: .day, value: -2, to: Date())!.addingTimeInterval(-3600)
-        let e = try await client.createEntry(NewEntry(workspaceId: workspaceId, description: "\(tag) manual", billable: true, start: start, stop: start.addingTimeInterval(5400)))
+        let e = try await client.createEntry(NewEntry(workspaceId: workspaceId, description: "\(tag) manual", projectId: projectId, billable: true, start: start, stop: start.addingTimeInterval(5400)))
         created.append(e.id)
         XCTAssertEqual(e.duration, 5400); XCTAssertTrue(e.billable)
         let updated = try await client.updateEntry(workspaceId: workspaceId, id: e.id, patch: EntryPatch(description: "\(tag) edited", stop: start.addingTimeInterval(3600)))
@@ -128,7 +145,7 @@ final class IntegrationTests: XCTestCase {
             do { for try await batch in stream where batch.contains(where: { $0.description == desc }) { got.fulfill(); break } } catch {}
         }
         try await Task.sleep(nanoseconds: 500_000_000)
-        let e = try await client.createEntry(NewEntry(workspaceId: workspaceId, description: desc, start: Date().addingTimeInterval(-60), stop: Date().addingTimeInterval(-30)))
+        let e = try await client.createEntry(NewEntry(workspaceId: workspaceId, description: desc, projectId: projectId, start: Date().addingTimeInterval(-60), stop: Date().addingTimeInterval(-30)))
         created.append(e.id)
         await fulfillment(of: [got], timeout: 12)
         listener.cancel()
@@ -137,7 +154,7 @@ final class IntegrationTests: XCTestCase {
     /// Two devices edit different fields of one entry while one is offline: both edits survive; same field: last write wins.
     func testPerFieldOfflineMergeAgainstRealServer() async throws {
         let start = Date().addingTimeInterval(-7200)
-        let seen = try await client.createEntry(NewEntry(workspaceId: workspaceId, description: "\(tag) merge", billable: false, start: start, stop: start.addingTimeInterval(1800)))
+        let seen = try await client.createEntry(NewEntry(workspaceId: workspaceId, description: "\(tag) merge", projectId: projectId, billable: false, start: start, stop: start.addingTimeInterval(1800)))
         created.append(seen.id)
         // Device B (online) changes billable and description-independent fields on the server.
         _ = try await client.updateEntry(workspaceId: workspaceId, id: seen.id, patch: EntryPatch(billable: true))
@@ -180,9 +197,9 @@ final class IntegrationTests: XCTestCase {
         let q = OfflineQueue()
         let start = Date().addingTimeInterval(-1800)
         let temp1 = q.allocateTempId()
-        q.enqueue(.create(tempId: temp1, entry: NewEntry(workspaceId: workspaceId, description: "\(tag) offline 1", start: start, stop: start.addingTimeInterval(600))))
+        q.enqueue(.create(tempId: temp1, entry: NewEntry(workspaceId: workspaceId, description: "\(tag) offline 1", projectId: projectId, start: start, stop: start.addingTimeInterval(600))))
         let temp2 = q.allocateTempId()
-        q.enqueue(.create(tempId: temp2, entry: NewEntry(workspaceId: workspaceId, description: "\(tag) offline 2", start: start.addingTimeInterval(600))))
+        q.enqueue(.create(tempId: temp2, entry: NewEntry(workspaceId: workspaceId, description: "\(tag) offline 2", projectId: projectId, start: start.addingTimeInterval(600))))
         // an update to entry 2 recorded while it still had a temp id after another op blocked coalescing
         q.enqueue(.delete(id: 987654321, workspaceId: workspaceId))        // (missing on server: counts as done)
         q.enqueue(.update(id: temp2, workspaceId: workspaceId, patch: EntryPatch(description: "\(tag) offline 2 edited")))
@@ -213,7 +230,7 @@ final class IntegrationTests: XCTestCase {
         let tempId = queue.allocateTempId()
         let start = Date().addingTimeInterval(-120)
         let description = "\(tag) receipt"
-        queue.enqueue(.create(tempId: tempId, entry: NewEntry(workspaceId: workspaceId, description: description, start: start)))
+        queue.enqueue(.create(tempId: tempId, entry: NewEntry(workspaceId: workspaceId, description: description, projectId: projectId, start: start)))
         let executor = APIQueueExecutor(client: scoped, replayUserId: userId)
 
         let first = await queue.replay(using: executor)

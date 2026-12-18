@@ -51,7 +51,10 @@ class ApiClient {
       try { return JSON.parse(text); } catch { throw new ApiError('decoding', 'Unexpected server response'); }
     }
     let msg = text;
-    try { const j = JSON.parse(text); msg = typeof j === 'string' ? j : (j.message || j.error || text); } catch { /* keep text */ }
+    try {
+      const j = JSON.parse(text);
+      msg = typeof j === 'string' ? j : (j?.message || j?.error || (typeof j?.detail === 'string' ? j.detail : text));
+    } catch { /* keep text */ }
     if (res.status === 401 || (res.status === 403 && /incorrect username/i.test(msg))) {
       throw new ApiError('unauthorized', 'The API token was rejected. Reconnect in Settings.', res.status);
     }

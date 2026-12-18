@@ -10,7 +10,8 @@ from test_portal_bridge import SECRET, signed_actor
 
 OFFLINE_ID = "tmp-" + "0a" * 16
 START = "2026-09-21T12:00:00Z"
-BODY = {"start": START, "duration": 900, "description": "Offline"}
+DRAFT = {"start": START, "duration": 900, "description": "Offline"}
+BODY = {**DRAFT, "project_id": 150000409}
 RECEIPTS = "offline_create_receipts"
 
 
@@ -20,9 +21,23 @@ def replay(client, headers, uid, body=BODY, *, wid=WID, offline_id=OFFLINE_ID, o
     })
 
 
+def test_replay_missing_project_can_retry_same_offline_id(client, admin, store):
+    uid = client.get("/api/v9/me", headers=admin).json()["id"]
+    rejected = replay(client, admin, uid, DRAFT)
+    assert rejected.status_code == 400
+    assert "Choose a project" in rejected.text
+    assert not store.list(RECEIPTS)
+    assert not store.list("time_entries", description="Offline")
+    saved = replay(client, admin, uid)
+    assert saved.status_code == 200
+    assert replay(client, admin, uid).json() == saved.json()
+    assert len(store.list(RECEIPTS)) == 1
+    assert len(store.list("time_entries", description="Offline")) == 1
+
+
 def test_replay_canonicalizes_create_and_does_not_duplicate(client, admin, store):
     uid = client.get("/api/v9/me", headers=admin).json()["id"]
-    payload = {**BODY, "pid": "150000409"}
+    payload = {**DRAFT, "pid": "150000409"}
     created = replay(client, admin, uid, payload)
     assert created.status_code == 200, created.text
     entry = created.json()
@@ -67,8 +82,11 @@ def test_replay_scopes_ids_to_account_and_workspace(client, admin, member, store
     assert not store.list(RECEIPTS)
 
     store.put("workspace_users", {"id": store.next_id(), "wid": other, "uid": member_uid})
+    other_project = {**store.get("projects", BODY["project_id"]), "id": store.next_id(), "workspace_id": other}
+    store.put("projects", other_project)
+    assert replay(client, member, member_uid, wid=other).status_code == 400
     responses = [replay(client, admin, admin_uid), replay(client, member, member_uid),
-                 replay(client, member, member_uid, wid=other)]
+                 replay(client, member, member_uid, {**BODY, "project_id": other_project["id"]}, wid=other)]
     assert [response.status_code for response in responses] == [200, 200, 200]
     assert len({response.json()["id"] for response in responses}) == 3
     assert len(store.list(RECEIPTS)) == 3

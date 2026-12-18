@@ -40,7 +40,7 @@ def test_live_dashboard_includes_all_running_timers_for_one_member(client, admin
     start = now().isoformat()
     entries = [
         client.post(f'/api/v9/workspaces/{WID}/time_entries', headers=member,
-                    json={'start': start, 'duration': -1, 'description': description}).json()
+                    json={"project_id": 150000421, 'start': start, 'duration': -1, 'description': description}).json()
         for description in ('Regular work', 'AI work')
     ]
     params = {'start_date': '2026-09-14', 'end_date': '2026-09-20'}

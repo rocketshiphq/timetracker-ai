@@ -9,6 +9,7 @@ import { fmtDur, todayKey, fmtClockMs } from './fmt.js';
 import { openEntryEditor, splitDialogFor } from './editors.js';
 import { get, post } from './api.js';
 import { calendarAvailable } from './gcal.js';
+import { chooseRecordingProject } from './components.js';
 
 const hourSizes = [32, 48, 96, 192];
 
@@ -241,7 +242,9 @@ export function createCalendarView(container, opts) {
         h('div.muted.small', s.ev.source === 'google' ? `Google Calendar${s.ev.calendar ? ': ' + s.ev.calendar : ''}` : 'Calendar feed'),
         h('div.row', { style: { marginTop: '10px' } }, h('button.btn.btn-primary.btn-sm', { type: 'button', onclick: async () => {
           try {
-            const e = await post('/tt/v1/calendar/events/to_entry', { title: s.ev.title, start: s.ev.start, end: s.ev.end, description: s.ev.title });
+            const project_id = await chooseRecordingProject('Create entry');
+            if (!project_id) return;
+            const e = await post('/tt/v1/calendar/events/to_entry', { title: s.ev.title, start: s.ev.start, end: s.ev.end, description: s.ev.title, project_id, workspace_id: state.wid });
             if (e && e.id) { await loadRange(days0()[0], days0()[days0().length - 1]); }
             toast('Time entry created'); pop.close(); render();
           } catch (e) { toastError(e); }
@@ -323,10 +326,12 @@ export function createCalendarView(container, opts) {
       col.removeEventListener('lostpointercapture', up);
       ghost.remove();
       endInteraction();
-      if (event.type === 'lostpointercapture' || !moved || !res) return;
+      if (event.type !== 'pointerup' || !moved || !res) return;
       const s = atMinutes(dk, res.startMin, tz()), e = atMinutes(dk, res.endMin, tz());
       try {
-        const created = await createEntry({ description: '' }, s, e);
+        const project_id = await chooseRecordingProject('Create entry');
+        if (!project_id) return;
+        const created = await createEntry({ description: '', project_id }, s, e);
         render();
         const el = root.querySelector(`.cal-block[data-id="${created.id}"]`);
         if (el) openEntryEditor(el, { ...created }, { onChange: () => render() });

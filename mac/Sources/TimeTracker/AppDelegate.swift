@@ -114,6 +114,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         commands.openWorkspace = { [weak self] in self?.showMainWindow() }
         commands.openSettings = { [weak self] in self?.showSettings() }
         commands.openManualEntry = { [weak self] e in self?.showManualEntry(e) }
+        commands.openCalendarEntry = { [weak self] title, start, end in
+            self?.showManualEntry(nil)
+            self?.manualModel.loadDraft(title, start: start, end: end)
+        }
+        store.showTimerDraft = { [weak self] in
+            guard let self, !self.popover.isShown else { return }
+            self.showMainWindow()
+        }
         commands.openTimeline = { [weak self] in self?.showTimeline() }
         commands.openWebApp = { [weak self] in self?.openWebApp() }
         commands.checkForUpdates = { [weak self] in self?.updater.checkForUpdates() }
@@ -364,8 +372,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         if let entry = store.current {
             stopTimer(id: entry.id)
         } else {
-            if store.latestStopped != nil { store.continueLatest() } else { store.startTimer() }
-            Notifier.shared.post(id: "toggle", title: "Timer started", body: store.current?.description ?? "", sound: false)
+            let started = store.latestStopped != nil ? store.continueLatest() : store.startTimer()
+            if started != nil {
+                Notifier.shared.post(id: "toggle", title: "Timer started", body: store.current?.description ?? "", sound: false)
+            }
         }
     }
 

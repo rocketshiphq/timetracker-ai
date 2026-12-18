@@ -91,18 +91,20 @@ fun EntryEditorSheet(vm: MainViewModel, state: RepoState, entry: TimeEntry?, onD
                 modifier = Modifier.fillMaxWidth().testTag("save_entry"),
                 onClick = {
                     if (entry == null) {
-                        vm.addManual(desc.trim(), projectId, tagIds, billable, start, stop)
+                        if (!vm.addManual(desc.trim(), projectId, tagIds, billable, start, stop)) {
+                            if (projectId == null) showProjects = true
+                            return@Button
+                        }
                     } else {
                         val patch = EntryPatch(
                             description = desc.trim().takeIf { it != entry.description },
                             projectId = projectId.takeIf { it != entry.projectId && it != null },
-                            clearProject = projectId == null && entry.projectId != null,
                             tagIds = tagIds.takeIf { it != entry.tagIds },
                             billable = billable.takeIf { it != entry.billable },
                             start = start.takeIf { it.epochSecond != entry.start.epochSecond },
                             stop = if (running) null else stop.takeIf { it.epochSecond != entry.stop?.epochSecond },
                         )
-                        vm.update(entry.id, patch)
+                        if (!vm.update(entry.id, patch)) return@Button
                     }
                     onDismiss()
                 },

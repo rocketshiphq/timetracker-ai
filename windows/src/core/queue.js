@@ -9,6 +9,15 @@
 //   {type:'delete', id, workspaceId}
 
 const { randomUUID } = require('node:crypto');
+// Before scoped receipts, Windows used timestamp-based IDs for queued creates.
+const SCOPED_OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const PROJECT_REQUIRED = 'Not recorded. Choose a project and try again.';
+const HTTP_400_PREFIX = 'Server error 400: ';
+const REQUIRED_FIELDS = /^Fill out the required fields: (Project|Description|Tags|Task)(, (Project|Description|Tags|Task))*$/;
+
+function isCreateValidationRejection(message) {
+  return message === PROJECT_REQUIRED || REQUIRED_FIELDS.test(message);
+}
 const PATCH_FIELDS = ['description', 'project_id', 'task_id', 'billable', 'tag_ids', 'start', 'stop'];
 
 class ApiError extends Error {
@@ -82,23 +91,28 @@ class OfflineQueue {
   resolve(id) { return this.idMap[id] ?? id; }
 
   _isUnsentTemp(id) { return id < 0 && this.idMap[id] === undefined; }
-  _createIndex(tempId) { return this.items.findIndex((i) => !i.submitted && i.op.type === 'create' && i.op.tempId === tempId); }
+  _createIndex(tempId, workspaceId) {
+    return this.items.findIndex(({ id, op, submitted }) =>
+      op.type === 'create' && op.tempId === tempId && op.entry.workspace_id === workspaceId &&
+      !submitted && SCOPED_OPERATION_ID.test(id));
+  }
   static _target(op) { return op.type === 'create' ? op.tempId : op.id; }
 
   /** Append an operation, coalescing where that is lossless. */
   enqueue(op, now = Date.now()) {
     const op2 = JSON.parse(JSON.stringify(op));
     this._change(() => {
-      if (op2.type === 'delete' && this._isUnsentTemp(op2.id) && this._createIndex(op2.id) !== -1) {
-        this.items = this.items.filter((i) => OfflineQueue._target(i.op) !== op2.id);
+      if (op2.type === 'delete' && this._isUnsentTemp(op2.id) && this._createIndex(op2.id, op2.workspaceId) !== -1) {
+        this.items = this.items.filter(({ op }) =>
+          OfflineQueue._target(op) !== op2.id || (op.type === 'create' ? op.entry.workspace_id : op.workspaceId) !== op2.workspaceId);
         return;
       }
       if (op2.type === 'update' && this._isUnsentTemp(op2.id)) {
-        const i = this._createIndex(op2.id);
+        const i = this._createIndex(op2.id, op2.workspaceId);
         if (i !== -1) { Object.assign(this.items[i].op.entry, op2.patch); return; }
       }
       if (op2.type === 'stop' && this._isUnsentTemp(op2.id)) {
-        const i = this._createIndex(op2.id);
+        const i = this._createIndex(op2.id, op2.workspaceId);
         if (i !== -1) { this.items[i].op.entry.stop = op2.at; return; }
       }
       if (op2.type === 'update') {
@@ -133,6 +147,34 @@ class OfflineQueue {
     return { ...op, id: this.idMap[op.id] ?? op.id };
   }
 
+  _repairedEntry(item) {
+    const { op, lastError } = item;
+    if (op.type !== 'create' || !this._isUnsentTemp(op.tempId)) return undefined;
+    const rejected = item.createValidationRejected ?? item.projectRequired ??
+      (lastError?.startsWith(HTTP_400_PREFIX) && isCreateValidationRejection(lastError.slice(HTTP_400_PREFIX.length)));
+    if (!rejected) return undefined;
+
+    const entry = { ...op.entry };
+    for (const { op: edit } of this.items.slice(1)) {
+      if (edit.id !== op.tempId || edit.workspaceId !== op.entry.workspace_id) continue;
+      if (edit.type === 'delete') break;
+      if (edit.type !== 'update') continue;
+      for (const field of PATCH_FIELDS) {
+        if (Object.hasOwn(edit.patch, field)) entry[field] = edit.patch[field];
+      }
+    }
+    if (Number.isSafeInteger(entry.project_id) && entry.project_id > 0 &&
+        PATCH_FIELDS.some((field) => !sameValue(op.entry[field], entry[field]))) return entry;
+  }
+
+  _repairCreate(item, entry) {
+    // The server checks receipts before validation. Its rejection proves this create was not recorded.
+    item.op.entry = entry;
+    item.lastError = null;
+    delete item.projectRequired;
+    delete item.createValidationRejected;
+  }
+
   /**
    * Replays in order; stops at the first failure.
    * executor: {create(entry,operationId), stop(ws,id,atIso), update(ws,id,patch,base), delete(ws,id)}
@@ -143,16 +185,25 @@ class OfflineQueue {
     let sent = 0;
     while (this.items.length) {
       if (!canContinue()) return { status: 'paused', sent, remaining: this.items.length };
-      const op = this._remap(this.items[0].op);
-      const itemId = this.items[0].id;
+      const item = this.items[0];
+      const op = this._remap(item.op);
+      const itemId = item.id;
       const acknowledged = op.type === 'create' && this.resolve(op.tempId) !== op.tempId;
+      if (op.type === 'create' && !acknowledged && !SCOPED_OPERATION_ID.test(itemId)) {
+        return { status: 'failed', sent, remaining: this.items.length,
+          message: 'Check whether the earlier offline entry was recorded before clearing the pending change.' };
+      }
       let result;
       try {
         const workspaceId = op.type === 'create' ? op.entry.workspace_id : op.workspaceId;
         if (!canSend(workspaceId)) {
           throw new ApiError('http', 'This account no longer has access to the pending change’s workspace.', 403);
         }
-        if (!this.items[0].submitted) this._change(() => { this.items[0].submitted = true; });
+        const repair = this._repairedEntry(item);
+        if (!item.submitted || repair) this._change(() => {
+          if (repair) this._repairCreate(item, repair);
+          item.submitted = true;
+        });
         if (op.type === 'create') {
           // A prior replay may have saved the server ID just before the app quit.
           result = acknowledged ? this.items[0].acknowledgement : await executor.create(op.entry, itemId);
@@ -170,10 +221,22 @@ class OfflineQueue {
         const err = e instanceof ApiError ? e : new ApiError('network', e && e.message ? e.message : String(e));
         // deleting something already gone counts as done
         if (!(op.type === 'delete' && err.kind === 'http' && err.status === 404)) {
-          this._change(() => {
-            this.items[0].attempts += 1;
-            this.items[0].lastError = err.message;
+          const repaired = this._change(() => {
+            const head = this.items[0];
+            if (head?.id !== itemId) return false;
+            head.attempts += 1;
+            head.lastError = err.message;
+            if (op.type !== 'create') return false;
+            const message = err.message.startsWith(HTTP_400_PREFIX) ?
+              err.message.slice(HTTP_400_PREFIX.length) : err.message;
+            head.createValidationRejected = err.kind === 'http' && err.status === 400 &&
+              isCreateValidationRejection(message);
+            const repair = this._repairedEntry(head);
+            if (!repair) return false;
+            this._repairCreate(head, repair);
+            return true;
           });
+          if (repaired) continue;
           return { status: err.isTransient ? 'offline' : 'failed', sent, remaining: this.items.length,
             message: err.message, unauthorized: err.isUnauthorized, unavailable: err.kind === 'notConfigured' };
         }

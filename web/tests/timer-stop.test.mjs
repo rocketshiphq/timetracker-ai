@@ -29,7 +29,10 @@ test('new timers and manual entries let the server apply the selected project bi
   const requests = [];
   globalThis.fetch = async (path, options) => {
     assert.equal(options.method, 'POST');
-    assert.equal(path, '/api/v9/workspaces/9/time_entries');
+    const url = new URL(path, 'https://time.example.com');
+    assert.equal(url.pathname, '/api/v9/workspaces/9/offline-replay/v1');
+    assert.equal(url.searchParams.get('expected_user_id'), '7');
+    assert.match(url.searchParams.get('offline_id'), /^tmp-[a-f0-9]{32}$/);
     const body = JSON.parse(options.body);
     requests.push(body);
     return json({
@@ -41,9 +44,10 @@ test('new timers and manual entries let the server apply the selected project bi
   assert.equal((await data.startTimer({ project_id: 20 }, at)).billable, true);
   assert.equal((await data.createEntry({ project_id: 21 }, at, at + 60000)).billable, false);
   assert.equal((await data.startTimer({ project_id: 20, billable: false }, at)).billable, false);
-  assert.equal((await data.startTimer({}, at)).billable, true);
+  await assert.rejects(data.startTimer({}, at), /Not recorded/);
+  await assert.rejects(data.createEntry({}, at, at + 60000), /Not recorded/);
   assert.deepEqual(requests.map((body) => [body.project_id, body.billable]), [
-    [20, undefined], [21, undefined], [20, false], [null, true],
+    [20, undefined], [21, undefined], [20, false],
   ]);
 });
 
@@ -127,6 +131,210 @@ test('a denied Stop freezes its entry and recovers after reload for the same acc
   assert.equal(state.current.id, next.id);
 });
 
+test('replay keeps a legacy offline draft that was saved before projects were required', async () => {
+  globalThis.localStorage = new MemoryStorage();
+  Object.assign(state, { user: session.user, session, wid: workspace.id, online: true });
+  const data = await import('../js/data.js?legacy-offline-project');
+  await data.queue.push({
+    type: 'create', tempId: 'tmp-legacy', wid: workspace.id,
+    body: { description: 'Previously saved work', start: entry.start, stop: click },
+  });
+  const attemptedWrites = [];
+  globalThis.fetch = async (path, { method }) => {
+    if (method !== 'GET') attemptedWrites.push(method);
+    return json([]);
+  };
+  await data.replayQueue();
+  assert.deepEqual(attemptedWrites, []);
+  assert.equal((await data.queue.list())[0].body.description, 'Previously saved work');
+  assert.equal(state.pendingProject, true);
+});
+
+test('a legacy draft is restored online, repaired in place, and replays with the same receipt after a lost response', async () => {
+  globalThis.localStorage = new MemoryStorage();
+  Object.assign(state, { user: session.user, session, wid: workspace.id, online: true });
+  const tempId = 'tmp-legacy-browser-0';
+  const requiredSession = { ...session, workspaces: [{ ...workspace, required_fields: ['description', 'tags'] }] };
+  state.session = requiredSession;
+  const draft = { ...entry, id: tempId, project_id: null, description: '', stop: click, duration: 3600, _local: true };
+  localStorage.setItem('tt.entries.7', JSON.stringify([draft]));
+  localStorage.setItem('tt.queue', JSON.stringify([
+    { type: 'create', tempId, wid: workspace.id, body: {
+      description: draft.description, start: draft.start, stop: draft.stop, duration: draft.duration,
+    } },
+    { type: 'update', id: 44, wid: workspace.id, userId: 7, body: { description: 'Independent edit' } },
+    { type: 'update', id: tempId, wid: workspace.id, body: { description: 'Pending edit' }, base: { description: draft.description } },
+  ]));
+  const writes = [];
+  let recorded;
+  globalThis.fetch = async (path, { method, body }) => {
+    const url = new URL(path, 'https://tracker.test');
+    if (method === 'GET') {
+      if (url.pathname === '/tt/v1/session') return json(requiredSession);
+      return json([]);
+    }
+    const payload = JSON.parse(body);
+    writes.push({ method, payload, url });
+    if (method === 'PUT') {
+      assert.match(url.pathname, /time_entries\/44$/);
+      return json({ ...entry, id: 44, description: payload.description });
+    }
+    assert.equal(method, 'POST');
+    assert.match(url.pathname, /workspaces\/9\/offline-replay\/v1$/);
+    assert.equal(url.searchParams.get('expected_user_id'), '7');
+    if (recorded) return json(recorded);
+    recorded = { ...entry, ...payload, id: 80 };
+    throw new Error('lost response after commit');
+  };
+
+  const data = await import('../js/data.js?legacy-project-online-reload');
+  await data.initData();
+  assert.equal(data.cache.get(tempId)?.description, 'Pending edit');
+  assert.equal(state.pendingProject, true);
+  assert.deepEqual(writes.map(({ method, payload }) => [method, payload.description]), [['PUT', 'Independent edit']]);
+  await assert.rejects(data.updateEntry(tempId, { project_id: 20, task_id: null }), /tags/i);
+  await data.updateEntry(tempId, { project_id: 20, task_id: null, tag_ids: [4], description: 'Final edit' });
+  const pending = await data.queue.list();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].tempId, tempId);
+  assert.equal(pending[0].body.project_id, 20);
+  assert.deepEqual(pending[0].body.tag_ids, [4]);
+  assert.equal(pending[0].body.description, 'Final edit');
+  assert.equal(pending[0].body.stop, click);
+  assert.equal(state.pendingProject, false);
+
+  await data.replayQueue();
+  assert.equal(state.online, false);
+  assert.equal(await data.queue.size(), 1);
+
+  const reopened = await import('../js/data.js?legacy-project-after-lost-response');
+  state.online = true;
+  await reopened.initData();
+  assert.deepEqual(writes.map(({ method }) => method), ['PUT', 'POST', 'POST']);
+  const receipt = writes[1].url.searchParams.get('offline_id');
+  assert.match(receipt, /^tmp-[0-9a-f]{32}$/);
+  assert.equal(writes[2].url.searchParams.get('offline_id'), receipt);
+  assert.deepEqual(writes[1].payload, writes[2].payload);
+  assert.equal(reopened.cache.has(tempId), false);
+  assert.equal(await reopened.queue.size(), 0);
+});
+
+test('legacy recovery preserves a possibly recorded draft without blocking a durable stop', async () => {
+  globalThis.localStorage = new MemoryStorage();
+  Object.assign(state, { user: session.user, session, wid: workspace.id, online: false });
+  const data = await import('../js/data.js?legacy-project-and-real-stop');
+  const tempId = 'tmp-possibly-recorded';
+  const draft = { ...entry, id: tempId, project_id: null, stop: click, duration: 3600, _local: true };
+  await data.queue.push({
+    type: 'create', tempId, wid: workspace.id, userId: session.user.id,
+    body: { description: draft.description, start: draft.start, stop: draft.stop },
+  });
+  const running = { ...entry, start: '2026-11-25T10:00:00Z' };
+  const writes = [];
+  data.applyRemote([draft, running]);
+  await data.stopTimer(Date.parse(click), running.id);
+  state.online = true;
+  globalThis.fetch = async (path, { method }) => {
+    if (method === 'GET') {
+      if (path === '/tt/v1/session') return json(session);
+      assert.match(path, /start_date=/);
+      return json([{ ...draft, id: 70 }]);
+    }
+    writes.push(method);
+    const url = new URL(path, 'https://tracker.test');
+    assert.equal(url.searchParams.get('expected_user_id'), '7');
+    return json({ ...running, stop: click, duration: 7200 });
+  };
+  await assert.rejects(data.updateEntry(tempId, { project_id: 20 }), /already a server entry/);
+  assert.equal((await data.queue.list())[0].body.project_id, undefined);
+  assert.deepEqual(writes, []);
+  await data.replayPendingStops(session);
+  assert.deepEqual(writes, ['PATCH']);
+  assert.equal(data.hasPendingStops(), false);
+  assert.equal(await data.queue.size(), 1);
+});
+
+test('another account cannot restore or write a legacy draft', async () => {
+  globalThis.localStorage = new MemoryStorage();
+  const otherSession = { ...session, user: { id: 8 } };
+  Object.assign(state, { user: otherSession.user, session: otherSession, wid: workspace.id, online: true });
+  const tempId = 'tmp-legacy-other-account';
+  localStorage.setItem('tt.entries.7', JSON.stringify([{ ...entry, id: tempId, _local: true }]));
+  localStorage.setItem('tt.queue', JSON.stringify([{ type: 'create', tempId, wid: workspace.id,
+    body: { start: entry.start, project_id: 20, description: 'Another account' } }]));
+  globalThis.fetch = async (_path, { method }) => {
+    assert.equal(method, 'GET');
+    return json([]);
+  };
+  const data = await import('../js/data.js?legacy-project-other-account');
+  await data.initData();
+  assert.equal(data.cache.has(tempId), false);
+  assert.equal(await data.queue.size(), 1);
+});
+
+test('legacy standalone changes without an owner stay queued under a different sign-in', async () => {
+  globalThis.localStorage = new MemoryStorage();
+  Object.assign(state, { user: session.user, session, wid: workspace.id, online: true });
+  const held = [
+    { type: 'update', id: 21, wid: workspace.id, body: { description: 'Unconfirmed edit' } },
+    { type: 'delete', id: 22, wid: workspace.id },
+  ];
+  localStorage.setItem('tt.queue', JSON.stringify([...held,
+    { type: 'update', id: 23, wid: workspace.id, userId: 7, body: { description: 'My edit' } },
+  ]));
+  const data = await import('../js/data.js?hold-ownerless-server-ops');
+  const sent = [];
+  globalThis.fetch = async (path, { method }) => {
+    if (method === 'GET') return json([]);
+    sent.push([method, path]);
+    return json({ ...entry, id: 23 });
+  };
+  await data.replayQueue();
+  assert.deepEqual(sent, [['PUT', '/api/v9/workspaces/9/time_entries/23']]);
+  assert.deepEqual(await data.queue.list(), held);
+});
+
+test('verified legacy creates with a project use an account-bound receipt and keep it through an interrupted replay', async () => {
+  globalThis.localStorage = new MemoryStorage();
+  Object.assign(state, { user: session.user, session, wid: workspace.id, online: true });
+  const tempId = 'tmp-legacy-owned-assigned';
+  const draft = { ...entry, id: tempId, project_id: 20, _local: true };
+  localStorage.setItem('tt.entries.7', JSON.stringify([draft]));
+  localStorage.setItem('tt.queue', JSON.stringify([{ type: 'create', tempId, wid: workspace.id,
+    body: { start: draft.start, project_id: draft.project_id, description: draft.description } }]));
+  let lookups = 0;
+  let allowWrite = false;
+  const receiptIds = [];
+  globalThis.fetch = async (path, { method }) => {
+    const url = new URL(path, 'https://tracker.test');
+    if (method === 'GET') {
+      if (url.searchParams.get('start_date') === entry.start) lookups++;
+      return json([]);
+    }
+    assert.equal(method, 'POST');
+    assert.match(url.pathname, /workspaces\/9\/offline-replay\/v1$/);
+    assert.equal(url.searchParams.get('expected_user_id'), '7');
+    receiptIds.push(url.searchParams.get('offline_id'));
+    if (!allowWrite) throw new Error('lost acknowledgement');
+    return json({ ...entry, id: 82, project_id: 20 });
+  };
+
+  const first = await import('../js/data.js?legacy-owned-assigned');
+  await first.initData();
+  assert.equal(await first.queue.size(), 1);
+  assert.equal(JSON.parse(localStorage.getItem('tt.queue'))[0].userId, 7);
+  assert.equal(lookups, 1);
+
+  allowWrite = true;
+  state.online = true;
+  const reopened = await import('../js/data.js?legacy-owned-assigned-reopen');
+  await reopened.initData();
+  assert.equal(await reopened.queue.size(), 0);
+  assert.equal(lookups, 1);
+  assert.deepEqual(receiptIds, [receiptIds[0], receiptIds[0]]);
+  assert.match(receiptIds[0], /^tmp-[0-9a-f]{32}$/);
+});
+
 test('a denied Stop reports a storage failure and a normal permission error restores a running timer', async () => {
   globalThis.localStorage = new MemoryStorage();
   localStorage.setItem = () => { throw new Error('storage is disabled'); };
@@ -157,7 +365,7 @@ test('offline real-entry Stop keeps its account scope and its place between an e
   await data.stopTimer(Date.parse(click));
   assert.equal(data.cache.get(entry.id).stop, click);
   assert.equal(state.pending, 2);
-  await data.startTimer({ description: 'Next timer' }, Date.parse(click) + 5000);
+  await data.startTimer({ description: 'Next timer', project_id: 20 }, Date.parse(click) + 5000);
   assert.equal(state.pending, 3);
 
   const completed = { ...entry, stop: click, duration: 3600, at: '2026-11-25T12:03:00.000000Z' };
@@ -219,8 +427,8 @@ test('two starts remain active and stopping the older one preserves the newer on
     stops.push(id);
     return json({ ...older, id, stop: click, duration: 3600, at: '2026-11-25T12:00:00.100000Z' });
   };
-  await data.startTimer({ description: older.description }, Date.parse(older.start));
-  await data.startTimer({ description: newer.description }, Date.parse(newer.start));
+  await data.startTimer({ description: older.description, project_id: 20 }, Date.parse(older.start));
+  await data.startTimer({ description: newer.description, project_id: 21 }, Date.parse(newer.start));
   await data.loadCurrent();
   assert.deepEqual(state.running.map((e) => e.id), [newer.id, older.id]);
   assert.equal(state.current.id, newer.id);
@@ -244,7 +452,7 @@ test('a running snapshot requested before a start cannot evict the new timer', a
   const snapshot = new Promise((resolve) => { sendSnapshot = resolve; });
   globalThis.fetch = async (_path, { method }) => method === 'GET' ? snapshot : json(newer);
   const loading = data.loadCurrent();
-  await data.startTimer({}, Date.parse(newer.start));
+  await data.startTimer({ project_id: 20 }, Date.parse(newer.start));
   sendSnapshot(json([entry]));
   await loading;
   assert.deepEqual(state.running.map((e) => e.id), [newer.id, entry.id]);

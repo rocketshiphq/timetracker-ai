@@ -20,12 +20,14 @@ final class PomodoroController: ObservableObject {
     func start() {
         machine = PomodoroMachine(config: settings.pomodoroConfig)
         trackedEntryID = store.current?.id
+        focusDraft = store.timerDraft
         if let cur = store.current {
             focusDraft = DraftEntry(description: cur.description, projectId: cur.projectId, tagIds: cur.tagIds)
-        } else if let last = store.latestStopped {
+        } else if focusDraft.projectId == nil, let last = store.latestStopped {
             focusDraft = DraftEntry(description: last.description, projectId: last.projectId, tagIds: last.tagIds)
         }
         run(machine.start(now: Date(), entryAlreadyRunning: trackedEntryID != nil))
+        guard trackedEntryID != nil else { return }
         startTimer()
         sync()
     }
@@ -67,7 +69,10 @@ final class PomodoroController: ObservableObject {
                     store.stopTimer(id: id)
                 }
                 trackedEntryID = nil
-            case .startBreakEntry: trackedEntryID = store.startTimer(DraftEntry(description: "Break"), billable: false)
+            case .startBreakEntry:
+                if let project = focusDraft.projectId {
+                    trackedEntryID = store.startTimer(DraftEntry(description: "Break", projectId: project), billable: false)
+                }
             case .playSound: if settings.data.pomodoroSounds { NSSound(named: "Glass")?.play() }
             case .notifyFocusComplete:
                 Notifier.shared.post(title: "Focus session complete", body: "Time for a \(settings.data.pomodoroBreakMinutes) minute break.", category: Notifier.Category.pomodoro, sound: false)

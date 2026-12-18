@@ -5,6 +5,22 @@ import * as c from '../lib/core.js';
 const S = { ...c.DEFAULT_SETTINGS, remindersEnabled: true, idleEnabled: true, idleMinutes: 5, stopAtDayEnd: true };
 const running = (startIso) => ({ id: 1, start: startIso, stop: null, duration: -1 });
 
+test('the recovery picker offers active projects from the saved workspace', () => {
+  const projects = [
+    { id: 1, workspace_id: 7, name: 'Client A' },
+    { id: 2, workspace_id: 12, name: 'Client B' },
+    { id: 3, workspace_id: 12, name: 'Client archive', active: false },
+    { id: 4, workspace_id: 12, name: 'Client template', template: true },
+    { id: 5, workspace_id: 12, name: 'Internal' },
+    { id: 6, name: 'Client without workspace' },
+  ];
+  assert.deepEqual(c.filterPickerProjects(projects, ' CLIENT ', '12').map((p) => p.id), [2]);
+  assert.deepEqual(c.filterPickerProjects(projects, 'client').map((p) => p.id), [1, 2, 6]);
+  assert.deepEqual(c.filterPickerProjects(projects, 'client', 99), []);
+  assert.deepEqual(c.filterPickerProjects(projects, 'client', 99, true).map((p) => p.id), [1, 2]);
+  assert.deepEqual(c.filterPickerProjects(projects, 'Client A', 12, true), []);
+});
+
 test('formatDuration', () => {
   assert.equal(c.formatDuration(0), '0:00:00');
   assert.equal(c.formatDuration(65), '0:01:05');

@@ -50,15 +50,91 @@ class OfflineQueueTest {
         val t = q.allocateTempId()
         q.enqueue(QueuedOperation.Create(t, newEntry("run")))
         val mapped = mutableListOf<Pair<Long, Long>>()
-        assertEquals(ReplayOutcome.Synced(1), q.replay(api) { temp, e -> mapped += temp to e.id })
+        assertEquals(ReplayOutcome.Synced(1), q.replay(api, 7) { temp, e -> mapped += temp to e.id })
         assertEquals(listOf(t to 1000L), mapped); assertEquals(1000L, q.resolve(t))
         // The UI may still hold the temp id; later operations are remapped instead of folded.
         q.enqueue(QueuedOperation.Update(t, 1, EntryPatch(billable = true)))
         q.enqueue(QueuedOperation.Stop(t, 1, t0.plusSeconds(60)))
         assertEquals(2, q.count)
-        assertEquals(ReplayOutcome.Synced(2), q.replay(api))
+        assertEquals(ReplayOutcome.Synced(2), q.replay(api, 7))
         assertEquals(listOf("create:run", "update:1000", "stop:1000"), api.calls)
         assertTrue(api.serverEntries.single().billable)
+    }
+
+    @Test fun retryAfterLosingCreateResponseUsesTheSameBodyAndKeepsLaterStop() = runTest {
+        val store = MemoryStore()
+        val initial = OfflineQueue(store)
+        val temp = initial.allocateTempId()
+        val body = newEntry("Unconfirmed timer")
+        val stop = t0.plusSeconds(600)
+        initial.enqueue(QueuedOperation.Create(temp, body))
+        val server = FakeApi()
+        val requests = mutableListOf<Pair<OfflineCreateReceipt?, NewEntry>>()
+        var accepted: TimeEntry? = null
+        val api = object : TimeTrackerApi by server {
+            override suspend fun createEntry(n: NewEntry, receipt: OfflineCreateReceipt?): TimeEntry {
+                requests += receipt to n
+                accepted?.let { return it }
+                accepted = server.createEntry(n, receipt)
+                initial.enqueue(QueuedOperation.Stop(temp, 1, stop))
+                throw ApiException(ApiException.Kind.NETWORK, message = "Response lost after create")
+            }
+        }
+        assertEquals(ReplayOutcome.Offline(2), initial.replay(api, 7))
+        val restarted = OfflineQueue(store)
+        assertEquals(ReplayOutcome.Synced(2), restarted.replay(api, 7))
+        assertEquals(2, requests.size)
+        assertEquals(requests[0], requests[1])
+        assertEquals(body, requests[1].second)
+        assertEquals(7L, requests[1].first?.expectedUserId)
+        assertTrue(requests[1].first?.operationId?.matches(Regex("tmp-[a-f0-9]{32}")) == true)
+        assertEquals(stop, server.serverEntries.single().stop)
+    }
+
+    @Test fun aCreateIsUnsentWhenTheFrozenRequestCannotBePersisted() = runTest {
+        val memory = MemoryStore()
+        var failWrites = false
+        val store = object : KeyValueStore by memory {
+            override fun put(key: String, value: String?) {
+                if (failWrites) throw java.io.IOException("No storage")
+                memory.put(key, value)
+            }
+        }
+        val q = OfflineQueue(store)
+        val temp = q.allocateTempId()
+        q.enqueue(QueuedOperation.Create(temp, newEntry()))
+        failWrites = true
+        val api = FakeApi()
+        assertTrue(q.replay(api, 7) is ReplayOutcome.Failed)
+        assertTrue(api.calls.isEmpty())
+        assertEquals(false, q.pending.single().createSubmitted)
+    }
+
+    @Test fun anOlderCreateWithUnknownDeliveryStaysPending() = runTest {
+        val store = MemoryStore()
+        val first = QueueItem(op = QueuedOperation.Create(-1, newEntry("Possibly sent before upgrade")))
+        val item = TTJson.encodeToString(QueueItem.serializer(), first).replace(",\"createSubmitted\":null", "")
+        store.put("queue", """{"items":[$item],"nextTempId":-2}""")
+        val queue = OfflineQueue(store)
+        val server = FakeApi()
+        assertTrue(queue.replay(server, 7) is ReplayOutcome.Failed)
+        assertTrue(server.calls.isEmpty())
+        assertEquals(first, queue.pending.single())
+    }
+
+    @Test fun aCreateRejectedForMissingProjectCanBeCorrected() = runTest {
+        val queue = OfflineQueue()
+        val temp = queue.allocateTempId()
+        queue.enqueue(QueuedOperation.Create(temp, newEntry()))
+        val server = FakeApi().apply {
+            failWith = ApiException(ApiException.Kind.HTTP, 400, "Not recorded. Choose a project and try again.")
+        }
+        assertTrue(queue.replay(server, 7) is ReplayOutcome.Failed)
+        queue.enqueue(QueuedOperation.Update(temp, 1, EntryPatch(projectId = 9)))
+        assertEquals(1, queue.count)
+        server.failWith = null
+        assertEquals(ReplayOutcome.Synced(1), queue.replay(server, 7))
+        assertEquals(9L, server.serverEntries.single().projectId)
     }
 
     @Test fun operationsReplayInOrder() = runTest {
@@ -67,14 +143,14 @@ class OfflineQueueTest {
         val t = q.allocateTempId()
         q.enqueue(QueuedOperation.Create(t, newEntry("run")))
         q.enqueue(QueuedOperation.Delete(999, 1))
-        assertEquals(ReplayOutcome.Synced(2), q.replay(api))
+        assertEquals(ReplayOutcome.Synced(2), q.replay(api, 7))
         assertEquals(listOf("create:run", "delete:999"), api.calls)
     }
 
     @Test fun offlineKeepsItemsAndReportsTransient() = runTest {
         val api = FakeApi().apply { offline = true }; val q = OfflineQueue()
         q.enqueue(QueuedOperation.Delete(3, 1))
-        val out = q.replay(api)
+        val out = q.replay(api, 7)
         assertEquals(ReplayOutcome.Offline(1), out)
         assertEquals(1, q.pending.single().attempts)
         assertNotNull(q.lastError)
@@ -84,7 +160,7 @@ class OfflineQueueTest {
         val api = FakeApi().apply { failWith = ApiException(ApiException.Kind.HTTP, 400, "Fill out the required fields: project") }
         val q = OfflineQueue()
         q.enqueue(QueuedOperation.Update(3, 1, EntryPatch(description = "x")))
-        val out = q.replay(api)
+        val out = q.replay(api, 7)
         assertTrue(out is ReplayOutcome.Failed)
         assertEquals(1, q.count)
         q.dropFirst(); assertTrue(q.isEmpty)
@@ -92,14 +168,14 @@ class OfflineQueueTest {
 
     @Test fun deleteOfMissingEntryCountsAsDone() = runTest {
         val q = OfflineQueue(); q.enqueue(QueuedOperation.Delete(404, 1))
-        assertEquals(ReplayOutcome.Synced(1), q.replay(FakeApi()))
+        assertEquals(ReplayOutcome.Synced(1), q.replay(FakeApi(), 7))
     }
 
     @Test fun updateSendsBase() = runTest {
         val api = FakeApi().apply { serverEntries += entry(50, description = "old") }
         val q = OfflineQueue()
         q.enqueue(QueuedOperation.Update(50, 1, EntryPatch(description = "new"), baseFor(entry(50, description = "old"), EntryPatch(description = "new"))))
-        q.replay(api)
+        q.replay(api, 7)
         assertEquals(JsonPrimitive("old"), api.updateBases.single()!!["description"])
         assertEquals("new", api.serverEntries.single().description)
     }

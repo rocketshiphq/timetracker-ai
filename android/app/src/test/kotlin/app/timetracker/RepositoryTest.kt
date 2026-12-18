@@ -59,21 +59,24 @@ class RepositoryTest {
     @Test fun startAndStopWhileOfflineSendsSingleCompletedEntry() = runTest {
         val api = FakeApi(); val r = repo(api); r.refresh()
         api.offline = true
-        r.startTimer("quick")
+        r.startTimer("quick", projectId = 10)
         clockNow = now.plusSeconds(300)
         val stopped = r.stopTimer()!!
         assertEquals(clockNow, stopped.stop); assertNull(r.state.value.running)
         assertEquals(1, r.queue.count) // stop folded into the unsent create
         api.offline = false; api.calls.clear()
         r.flush()
-        assertEquals(listOf("create:quick"), api.calls)
+        assertEquals(listOf("session", "create:quick"), api.calls)
         assertEquals(clockNow, api.serverEntries.single().stop)
     }
 
     @Test fun startingStopsRunningEntryAtNewStart() = runTest {
         val api = FakeApi().apply { serverEntries += entry(1, "2026-10-21T09:00:00Z", null, "first") }
         val r = repo(api); r.refresh()
-        r.startTimer("second", start = now)
+        assertThrows(IllegalArgumentException::class.java) { r.startTimer("Unassigned", start = now) }
+        assertEquals(1L, r.state.value.running?.id)
+        assertEquals(0, r.queue.count)
+        r.startTimer("second", projectId = 10, start = now)
         val s = r.state.value
         assertEquals("second", s.running?.description)
         assertEquals(now, s.entries.first { it.id == 1L }.stop)
@@ -92,8 +95,9 @@ class RepositoryTest {
     @Test fun editSendsBaseAndAppliesLocally() = runTest {
         val api = FakeApi().apply { serverEntries += entry(1, description = "old", projectId = 10) }
         val r = repo(api); r.refresh()
-        r.updateEntry(1, EntryPatch(description = "new", clearProject = true))
-        assertEquals("new", r.state.value.entries.single().description); assertNull(r.state.value.entries.single().projectId)
+        assertThrows(IllegalArgumentException::class.java) { r.updateEntry(1, EntryPatch(clearProject = true)) }
+        r.updateEntry(1, EntryPatch(description = "new", projectId = 11))
+        assertEquals("new", r.state.value.entries.single().description); assertEquals(11L, r.state.value.entries.single().projectId)
         r.flush()
         val base = api.updateBases.single()!!
         assertEquals(JsonPrimitive("old"), base["description"]); assertEquals(JsonPrimitive(10L), base["project_id"])
@@ -114,7 +118,7 @@ class RepositoryTest {
 
     @Test fun manualEntryRejectsEndBeforeStart() = runTest {
         val r = repo(); r.refresh()
-        assertThrows(IllegalArgumentException::class.java) { r.addManual("x", null, emptyList(), false, now, now.minusSeconds(5)) }
+        assertThrows(IllegalArgumentException::class.java) { r.addManual("x", 10, emptyList(), false, now, now.minusSeconds(5)) }
     }
 
     @Test fun refreshDoesNotClobberPendingLocalChanges() = runTest {
@@ -186,7 +190,7 @@ class RepositoryTest {
         val first = reopen()
         assertTrue(first.refresh())
         original.offline = true
-        first.startTimer("Pending work")
+        first.startTimer("Pending work", projectId = 10)
         assertEquals(ReplayOutcome.Offline(1), first.flush())
 
         val relaunched = reopen()
@@ -221,7 +225,7 @@ class RepositoryTest {
         val credentials = MemoryCredentialStore(originalCredentials)
         val repository = repo(store = store, creds = credentials)
         assertTrue(repository.refresh())
-        repository.startTimer("Pending work")
+        repository.startTimer("Pending work", projectId = 10)
         failWrites = true
 
         assertTrue(runCatching { repository.disconnect() }.isFailure)
@@ -231,13 +235,102 @@ class RepositoryTest {
         assertEquals(1, OfflineQueue(memory).count)
     }
 
+    @Test fun emptyQueueCannotMoveCacheToAnotherServerWithTheSameUserId() = runTest {
+        val api = FakeApi()
+        val store = MemoryStore()
+        val creds = MemoryCredentialStore(Credentials("http://x", "t"))
+        val r = repo(api, store, creds)
+        assertTrue(r.refresh())
+        val original = store.get("cache")
+        creds.save(Credentials("http://y", "t"))
+        api.calls.clear()
+        assertFalse(r.refresh())
+        assertTrue(api.calls.isEmpty())
+        assertEquals(original, store.get("cache"))
+        creds.save(Credentials("http://x", "t"))
+        assertTrue(r.refresh())
+    }
+
+    @Test fun refreshPreservesCreateOwnerWhenAccountChangesDuringReplay() = runTest {
+        val store = MemoryStore()
+        val server = FakeApi()
+        val owner = server.user
+        val receipts = mutableListOf<OfflineCreateReceipt>()
+        var switchOnCreate = true
+        val api = object : TimeTrackerApi by server {
+            override suspend fun createEntry(n: NewEntry, receipt: OfflineCreateReceipt?): TimeEntry {
+                val submitted = requireNotNull(receipt)
+                receipts += submitted
+                if (switchOnCreate) server.user = owner.copy(id = 8)
+                if (submitted.expectedUserId != server.user.id) {
+                    throw ApiException(ApiException.Kind.HTTP, 409, "The offline entry belongs to a different signed-in account")
+                }
+                return server.createEntry(n, submitted)
+            }
+        }
+        fun reopen() = TimeRepository(
+            store, MemoryCredentialStore(Credentials("http://x", "t")), { _, _ -> api },
+            backgroundScope, clock = { now }, autoFlush = false,
+        )
+
+        val first = reopen()
+        assertTrue(first.refresh())
+        first.startTimer("Pending work", projectId = 10)
+        assertFalse(first.refresh())
+        val originalReceipt = receipts.single()
+        assertEquals(owner.id, originalReceipt.expectedUserId)
+
+        val restarted = reopen()
+        assertEquals(owner.id, restarted.state.value.user?.id)
+        assertEquals("Pending work", restarted.state.value.running?.description)
+        assertTrue(restarted.flush() is ReplayOutcome.Failed)
+        assertEquals(1, restarted.queue.count)
+        assertEquals(listOf(originalReceipt), receipts)
+        assertTrue(server.serverEntries.isEmpty())
+
+        switchOnCreate = false
+        server.user = owner
+        assertEquals(ReplayOutcome.Synced(1), restarted.flush())
+        assertEquals(listOf(originalReceipt, originalReceipt), receipts)
+        assertEquals("Pending work", server.serverEntries.single().description)
+    }
+
+    @Test fun mismatchedSessionBlocksQueuedStopsUpdatesAndDeletes() = runTest {
+        val api = FakeApi().apply {
+            serverEntries += entry(1, stop = null)
+            serverEntries += entry(2, description = "Before update")
+            serverEntries += entry(3)
+        }
+        val owner = api.user
+        val r = repo(api)
+        assertTrue(r.refresh())
+        r.stopTimer(now)
+        r.updateEntry(2, EntryPatch(description = "After update"))
+        r.deleteEntry(3)
+        val pending = r.queue.pending
+        api.user = owner.copy(id = 8)
+        api.calls.clear()
+
+        assertTrue(r.flush() is ReplayOutcome.Failed)
+        assertFalse(r.refresh())
+        assertTrue(api.calls.isNotEmpty())
+        assertTrue(api.calls.all { it == "session" })
+        assertEquals(pending, r.queue.pending)
+        assertEquals(owner.id, r.state.value.user?.id)
+
+        api.user = owner
+        api.calls.clear()
+        assertEquals(ReplayOutcome.Synced(3), r.flush())
+        assertEquals(listOf("session", "stop:1", "update:2", "delete:3"), api.calls)
+    }
+
     @Test fun unownedLegacyQueueIsPreservedWithoutBlockingSignIn() = runTest {
         val store = MemoryStore()
         val originalCredentials = Credentials("https://api.example.com", "first")
         val credentials = MemoryCredentialStore(originalCredentials)
         val previous = repo(store = store, creds = credentials)
         assertTrue(previous.refresh())
-        previous.startTimer("Pending work")
+        previous.startTimer("Pending work", projectId = 10)
         val legacyQueue = store.get("queue")
         val cache = TTJson.parseToJsonElement(requireNotNull(store.get("cache"))).jsonObject
         store.put("cache", JsonObject(cache - "baseUrl").toString())
@@ -258,7 +351,7 @@ class RepositoryTest {
         val credentials = MemoryCredentialStore(Credentials("https://api.example.com", "first"))
         val previous = repo(store = store, creds = credentials)
         assertTrue(previous.refresh())
-        previous.startTimer("Pending work")
+        previous.startTimer("Pending work", projectId = 10)
         val pendingQueue = store.get("queue")
         credentials.clear()
 
@@ -271,6 +364,21 @@ class RepositoryTest {
         assertTrue(relaunched.queue.isEmpty)
         assertEquals(pendingQueue, store.get("queue.recovery"))
         assertTrue(replacement.serverEntries.isEmpty())
+    }
+
+    @Test fun unownedLegacyQueueIsNeverSentUsingExistingCredentials() = runTest {
+        val store = MemoryStore()
+        val old = OfflineQueue(store)
+        old.enqueue(QueuedOperation.Create(old.allocateTempId(), NewEntry(1, "Unknown owner", start = now)))
+        val originalQueue = store.get("queue")
+        val server = FakeApi()
+        val repository = repo(api = server, store = store)
+        assertTrue(repository.refresh())
+        assertTrue(repository.state.value.recoveryRequired)
+        assertTrue(repository.queue.isEmpty)
+        assertEquals(originalQueue, store.get("queue.recovery"))
+        assertTrue(server.serverEntries.isEmpty())
+        assertTrue(server.calls.none { it.startsWith("create") })
     }
 
     @Test fun favoritesAddStartRemove() = runTest {

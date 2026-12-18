@@ -57,6 +57,9 @@ test('idle logic', () => {
   assert.deepEqual(planIdleChoice('keep', c), []);
   assert.deepEqual(planIdleChoice('discard', c), [{ op: 'stop', at: 100 }]);
   assert.deepEqual(planIdleChoice('discard_continue', c), [{ op: 'stop', at: 100 }, { op: 'start_copy', at: 900 }]);
+  assert.deepEqual(planIdleChoice('discard_continue', { ...c, needsProject: true }), [
+    { op: 'assign_project' }, { op: 'stop', at: 100 }, { op: 'start_copy', at: 900 },
+  ]);
   assert.deepEqual(planIdleChoice('add_entry', c), [{ op: 'split', at: 100 }, { op: 'stop', at: 900, target: 'second' }]);
 });
 test('pomodoro', () => {

@@ -23,7 +23,7 @@ def now():
 
 # ----------------------------------------------------------------------------- timer
 def test_start_stop_and_current(client, member):
-    r = client.post(f"{W}/time_entries", headers=member, json={"start": iso(now()), "duration": -1, "description": "Brief",
+    r = client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": iso(now()), "duration": -1, "description": "Brief",
                                                                "workspace_id": WID, "created_with": "test"})
     assert r.status_code == 200, r.text
     te = r.json()
@@ -37,7 +37,7 @@ def test_start_stop_and_current(client, member):
 
 def test_stop_after_sign_in_uses_original_click_and_preserves_completed_entry(client, member):
     start = now().replace(microsecond=0) - timedelta(hours=1)
-    entry = client.post(f"{W}/time_entries", headers=member, json={"start": iso(start), "duration": -1}).json()
+    entry = client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": iso(start), "duration": -1}).json()
     path = f"{W}/time_entries/{entry['id']}/stop"
     intended = start + timedelta(minutes=50)
     stopped = client.patch(path, headers=member, params={"at": iso(intended)})
@@ -47,7 +47,7 @@ def test_stop_after_sign_in_uses_original_click_and_preserves_completed_entry(cl
 
 
 def test_account_scoped_stop_rejects_a_different_actor_or_entry_owner(client, member, admin):
-    entry = client.post(f"{W}/time_entries", headers=member, json={"start": iso(now()), "duration": -1}).json()
+    entry = client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": iso(now()), "duration": -1}).json()
     path = f"{W}/time_entries/{entry['id']}/stop"
     admin_id = client.get("/api/v9/me", headers=admin).json()["id"]
     assert client.patch(path, headers=admin, params={"expected_user_id": entry["user_id"]}).status_code == 409
@@ -58,7 +58,7 @@ def test_account_scoped_stop_rejects_a_different_actor_or_entry_owner(client, me
 
 def test_concurrent_stops_keep_first_committed_timestamp(client, member, store, monkeypatch):
     start = now() - timedelta(hours=1)
-    entry = client.post(f"{W}/time_entries", headers=member, json={"start": iso(start), "duration": -1}).json()
+    entry = client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": iso(start), "duration": -1}).json()
     path = f"{W}/time_entries/{entry['id']}/stop"
     writers = Barrier(2, timeout=5)
     put_if = store.put_if
@@ -79,7 +79,7 @@ def test_concurrent_stops_keep_first_committed_timestamp(client, member, store, 
 
 def test_parallel_timers_can_be_seen_and_stopped_independently(client, member, admin):
     a, b = [
-        client.post(f"{W}/time_entries", headers=member, json={"start": start, "duration": -1}).json()
+        client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": start, "duration": -1}).json()
         for start in ("2020-10-25T17:00:00Z", "2020-10-25T18:00:00Z")
     ]
     running_path = "/api/v9/me/time_entries/running"
@@ -107,7 +107,7 @@ def test_slack_requires_timer_id_when_multiple_are_running(client, store, member
     store.put("slack_links", {"id": "test-user", "user_id": 13100001})
     a, b = [
         client.post(f"{W}/time_entries", headers=member,
-                    json={"start": "2020-10-26T09:00:00Z", "duration": -1, "description": description}).json()
+                    json={"project_id": 150000421, "start": "2020-10-26T09:00:00Z", "duration": -1, "description": description}).json()
         for description in ("Regular", "AI")
     ]
     path = "/tt/v1/slack/command"
@@ -120,6 +120,21 @@ def test_slack_requires_timer_id_when_multiple_are_running(client, store, member
     assert stopped["text"].startswith("Stopped")
     assert not store.get("time_entries", a["id"])["running"]
     assert store.get("time_entries", b["id"])["running"]
+
+
+def test_slack_only_starts_with_a_unique_visible_project(client, store, monkeypatch):
+    from app import tt_api
+
+    monkeypatch.setattr(tt_api, "_slack_verify", lambda *_: None)
+    store.put("slack_links", {"id": "test-user", "user_id": 13100001})
+    for text in ("start Writing", "start Writing @", "start Writing @Secret Pitch"):
+        response = client.post("/tt/v1/slack/command", data={"user_id": "test-user", "text": text})
+        assert response.raise_for_status().json()["text"].startswith("Not recorded.")
+    assert store.list("time_entries", running=True, user_id=13100001) == []
+    response = client.post("/tt/v1/slack/command", data={"user_id": "test-user", "text": "start Writing @Acme Apps"})
+    assert response.raise_for_status().json()["text"] == "Started: Writing"
+    running, = store.list("time_entries", running=True, user_id=13100001)
+    assert running["project_id"] == 150000409
 
 
 def test_backdated_manual_entry_and_edit(client, member):
@@ -135,12 +150,12 @@ def test_backdated_manual_entry_and_edit(client, member):
 
 
 def test_future_start_rejected_for_timer(client, member):
-    r = client.post(f"{W}/time_entries", headers=member, json={"start": iso(now() + timedelta(hours=2)), "duration": -1})
+    r = client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": iso(now() + timedelta(hours=2)), "duration": -1})
     assert r.status_code == 400
 
 
 def test_delete_is_soft_and_visible_to_since_sync(client, member):
-    te = client.post(f"{W}/time_entries", headers=member, json={"start": "2026-09-01T09:00:00Z", "duration": 60}).json()
+    te = client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": "2026-09-01T09:00:00Z", "duration": 60}).json()
     since = int(time.time()) - 5
     assert client.delete(f"{W}/time_entries/{te['id']}", headers=member).status_code == 200
     changed = client.get("/api/v9/me/time_entries", params={"since": since}, headers=member).json()
@@ -149,7 +164,7 @@ def test_delete_is_soft_and_visible_to_since_sync(client, member):
 
 
 def test_bulk_patch(client, member):
-    ids = [client.post(f"{W}/time_entries", headers=member, json={"start": f"2026-09-0{d}T09:00:00Z", "duration": 600}).json()["id"]
+    ids = [client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000409, "start": f"2026-09-0{d}T09:00:00Z", "duration": 600}).json()["id"]
            for d in (2, 3)]
     r = client.patch(f"{W}/time_entries/{ids[0]},{ids[1]}", headers=member,
                      json=[{"op": "replace", "path": "/project_id", "value": 150000421},
@@ -160,14 +175,16 @@ def test_bulk_patch(client, member):
         assert e["project_id"] == 150000421 and e["description"] == "Bulk"
 
 
-def test_project_edits_can_preserve_legacy_billable_status(client, member):
-    body = {"start": "2026-09-02T09:00:00Z", "duration": 600, "billable": False}
+def test_project_edits_can_preserve_legacy_billable_status(client, member, store):
+    body = {"start": "2026-09-02T09:00:00Z", "duration": 600, "billable": False, "project_id": 150000421}
     original = client.post(f"{W}/time_entries", headers=member, json=body).json()
+    store.put("time_entries", {**store.get("time_entries", original["id"]), "project_id": None})
     path = f"{W}/time_entries/{original['id']}"
     update = {"project_id": 150000409, "_keep_billable": True, "_base": {"project_id": None}}
     assert client.put(path, headers=member, json=update).json()["billable"] is False
 
     second = client.post(f"{W}/time_entries", headers=member, json=body).json()
+    store.put("time_entries", {**store.get("time_entries", second["id"]), "project_id": None})
     batch = client.patch(f"{path},{second['id']}", headers=member, json=[
         {"op": "replace", "path": "/project_id", "value": 150000409},
         {"op": "replace", "path": "/_keep_billable", "value": True},
@@ -189,10 +206,13 @@ def test_web_project_edits_default_billable_only_on_first_assignment(client, mem
     entries = f"{W}/time_entries"
     def create(**extra):
         response = client.post(entries, headers=member, json={
-            "start": "2026-09-02T09:00:00Z", "duration": 600, **extra,
+            "start": "2026-09-02T09:00:00Z", "duration": 600, "project_id": other_id, **extra,
         })
         assert response.status_code == 200
-        return response.json()["id"]
+        entry_id = response.json()["id"]
+        if "project_id" not in extra:
+            store.put("time_entries", {**store.get("time_entries", entry_id), "project_id": None})
+        return entry_id
 
     def update(entry_id, **extra):
         response = client.put(f"{entries}/{entry_id}", headers=member, json={"_billable_on_assignment": True, **extra})
@@ -216,7 +236,7 @@ def test_web_project_edits_default_billable_only_on_first_assignment(client, mem
 
 
 def test_tags_by_name_created_and_returned(client, member):
-    te = client.post(f"{W}/time_entries", headers=member, json={"start": "2026-09-02T09:00:00Z", "duration": 60,
+    te = client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": "2026-09-02T09:00:00Z", "duration": 60,
                                                                 "tags": ["meeting", "deep work"]}).json()
     assert set(te["tags"]) == {"meeting", "deep work"} and len(te["tag_ids"]) == 2
 
@@ -249,7 +269,7 @@ def test_member_reports_only_own_rates_hidden(client, member):
 
 
 def test_admin_can_create_entry_for_member(client, admin):
-    te = client.post(f"{W}/time_entries", headers=admin, json={"start": "2026-09-03T09:00:00Z", "duration": 600,
+    te = client.post(f"{W}/time_entries", headers=admin, json={"project_id": 150000421, "start": "2026-09-03T09:00:00Z", "duration": 600,
                                                                "user_id": 13100001}).json()
     assert te["user_id"] == 13100001
 
@@ -275,9 +295,9 @@ def test_deactivated_user_locked_out(client, admin, member, store):
 # ----------------------------------------------------------------------------- locking & approvals
 def test_workspace_lock_blocks_backdated_edits(client, admin, member):
     client.put(W, headers=admin, json={"report_locked_at": "2026-09-01"})
-    r = client.post(f"{W}/time_entries", headers=member, json={"start": "2026-08-20T09:00:00Z", "duration": 60})
+    r = client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": "2026-08-20T09:00:00Z", "duration": 60})
     assert r.status_code == 403 and "locked" in r.json()
-    assert client.post(f"{W}/time_entries", headers=member, json={"start": "2026-09-02T09:00:00Z", "duration": 60}).status_code == 200
+    assert client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": "2026-09-02T09:00:00Z", "duration": 60}).status_code == 200
 
 
 def test_approved_timesheet_locks_week(client, admin, member):
@@ -285,15 +305,15 @@ def test_approved_timesheet_locks_week(client, admin, member):
     assert sheet["status"] == "submitted" and sheet["tracked_seconds"] == 20 * 3600
     assert client.post(f"/tt/v1/workspaces/{WID}/timesheets/{sheet['id']}/approve", headers=member).status_code == 403
     client.post(f"/tt/v1/workspaces/{WID}/timesheets/{sheet['id']}/approve", headers=admin, json={"comment": "ok"})
-    r = client.post(f"{W}/time_entries", headers=member, json={"start": "2026-09-15T12:00:00Z", "duration": 60})
+    r = client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": "2026-09-15T12:00:00Z", "duration": 60})
     assert r.status_code == 403
     client.post(f"/tt/v1/workspaces/{WID}/timesheets/{sheet['id']}/reject", headers=admin, json={"comment": "reopen"})
-    assert client.post(f"{W}/time_entries", headers=member, json={"start": "2026-09-15T12:00:00Z", "duration": 60}).status_code == 200
+    assert client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": "2026-09-15T12:00:00Z", "duration": 60}).status_code == 200
 
 
 # ----------------------------------------------------------------------------- reports
 def test_overlapping_completed_timers_both_count_in_weekly_and_summary(client, member):
-    data = {"start": "2020-10-26T09:00:00Z", "duration": -1, "description": "Parallel work"}
+    data = {"start": "2020-10-26T09:00:00Z", "duration": -1, "description": "Parallel work", "project_id": 150000421}
     first, second = [client.post(f"{W}/time_entries", headers=member, json=data).json() for _ in range(2)]
     for entry in (first, second):
         stopped = client.patch(f"{W}/time_entries/{entry['id']}/stop", headers=member,
@@ -334,7 +354,7 @@ def test_summary_redacts_hourly_rates(client, admin, store):
 def test_report_dates_use_entry_owner_timezone(client, admin):
     # Toggl semantics (verified against Toggl during migration): a report day is the entry OWNER's local day.
     # 20:00 UTC on 2026-09-30 is still 30 Sep in Madrid (requester) but 1 Oct 01:30 in Kolkata (owner).
-    client.post(f"{W}/time_entries", headers=admin, json={"start": "2026-09-30T20:00:00Z", "duration": 600, "user_id": 12100001})
+    client.post(f"{W}/time_entries", headers=admin, json={"project_id": 150000421, "start": "2026-09-30T20:00:00Z", "duration": 600, "user_id": 12100001})
     sep = client.post(f"/reports/api/v3/workspace/{WID}/search/time_entries", headers=admin,
                       json={"start_date": "2026-09-01", "end_date": "2026-09-30", "user_ids": [12100001], "page_size": 1000}).json()
     octo = client.post(f"/reports/api/v3/workspace/{WID}/search/time_entries", headers=admin,
@@ -344,7 +364,7 @@ def test_report_dates_use_entry_owner_timezone(client, admin):
 
 
 def test_running_entries_excluded_from_reports(client, member):
-    client.post(f"{W}/time_entries", headers=member, json={"start": iso(now() - timedelta(minutes=5)), "duration": -1})
+    client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": iso(now() - timedelta(minutes=5)), "duration": -1})
     d = now().date().isoformat()
     rows = client.post(f"/reports/api/v3/workspace/{WID}/search/time_entries", headers=member,
                        json={"start_date": d, "end_date": d}).json()
@@ -415,7 +435,7 @@ def test_audit_log_and_webhook_signature(client, admin, monkeypatch):
     sub = client.post(f"/webhooks/api/v1/subscriptions/{WID}", headers=admin, json={
         "url_callback": "https://example.test/hook", "event_filters": [{"entity": "time_entry", "action": "*"}],
         "secret": "s3cret"}).json()
-    te = client.post(f"{W}/time_entries", headers=admin, json={"start": "2026-09-02T09:00:00Z", "duration": 60}).json()
+    te = client.post(f"{W}/time_entries", headers=admin, json={"project_id": 150000421, "start": "2026-09-02T09:00:00Z", "duration": 60}).json()
     assert sent and sent[-1][2]["X-Webhook-Signature-256"] == events.sign("s3cret", sent[-1][1])
     log = client.get(f"/tt/v1/workspaces/{WID}/audit_log", headers=admin, params={"entity": "time_entry"}).json()
     assert any(e["entity_id"] == te["id"] and e["action"] == "created" for e in log)
@@ -449,7 +469,7 @@ def test_exempt_reminder_keeps_hours_and_alerts(store, client, member, overrides
                                    "is_active": True, "employment_type": "full_time", "standup_required": True, **overrides})
     store.put("alerts", {"id": 1, "workspace_id": WID, "threshold_hours": 1})
     client.post(f"{W}/time_entries", headers=member,
-                json={"start": "2026-09-21T09:00:00Z", "duration": 1200}).raise_for_status()
+                json={"project_id": 150000421, "start": "2026-09-21T09:00:00Z", "duration": 1200}).raise_for_status()
     r = client.get("/tt/v1/reminders/status", headers=member, params={"date_": "2026-09-22"}).json()
     assert r["logged_seconds"] == 1200
     assert r["policy_applies"] is False and r["state"] == "ok" and r["consequence"] is None
@@ -493,10 +513,10 @@ def test_overlap_range_and_leave_policy_allocate_local_days(client, member, stor
     store.put("users", user)
     store.put("team_members", {**store.get("team_members", 1), "timezone": user["timezone"]})
     overnight = client.post(f"{W}/time_entries", headers=member, json={
-        "start": "2026-11-15T17:30:00Z", "duration": 4 * 3600 + 1799,
+        "project_id": 150000421, "start": "2026-11-15T17:30:00Z", "duration": 4 * 3600 + 1799,
     }).json()
     ends_at_midnight = client.post(f"{W}/time_entries", headers=member, json={
-        "start": "2026-11-15T18:00:00Z", "duration": 1800,
+        "project_id": 150000421, "start": "2026-11-15T18:00:00Z", "duration": 1800,
     }).json()
     params = {"start_date": "2026-11-16", "end_date": "2026-11-16"}
     route = "/api/v9/me/time_entries"
@@ -506,7 +526,7 @@ def test_overlap_range_and_leave_policy_allocate_local_days(client, member, stor
     assert ends_at_midnight["id"] != overnight["id"]
 
     running = client.post(f"{W}/time_entries", headers=member, json={
-        "start": "2026-11-16T18:15:00Z", "duration": -1,
+        "project_id": 150000421, "start": "2026-11-16T18:15:00Z", "duration": -1,
     }).json()
     overlaps = client.get(route, headers=member, params={**params, "include_overlaps": True}).json()
     assert [e["id"] for e in overlaps] == [running["id"], overnight["id"]]
@@ -525,7 +545,7 @@ def test_overlap_range_and_leave_policy_allocate_local_days(client, member, stor
 
 def test_split_rejection_keeps_original_hours(client, member, store):
     te = client.post(f"{W}/time_entries", headers=member,
-                     json={"start": "2026-09-22T09:00:00Z", "duration": 1200}).json()
+                     json={"project_id": 150000421, "start": "2026-09-22T09:00:00Z", "duration": 1200}).json()
     ws = store.get("workspaces", WID)
     store.put("workspaces", {**ws, "required_fields": ["description"]})
     before = store.get("time_entries", te["id"])
@@ -537,7 +557,7 @@ def test_split_rejection_keeps_original_hours(client, member, store):
 
 def test_split_running_entry_and_replay(client, member):
     te = client.post(f"{W}/time_entries", headers=member, json={
-        "start": "2026-09-22T09:00:00Z", "duration": -1, "description": "First task",
+        "project_id": 150000421, "start": "2026-09-22T09:00:00Z", "duration": -1, "description": "First task",
     }).json()
     route = f"/tt/v1/workspaces/{WID}/time_entries/{te['id']}/split"
     body = {"at": "2026-09-22T09:20:00Z"}
@@ -549,7 +569,7 @@ def test_split_running_entry_and_replay(client, member):
 
 
 def test_split_duplicate_overlaps(client, member):
-    te = client.post(f"{W}/time_entries", headers=member, json={"start": "2026-09-22T09:00:00Z", "duration": 3600}).json()
+    te = client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": "2026-09-22T09:00:00Z", "duration": 3600}).json()
     a, b = client.post(f"/tt/v1/workspaces/{WID}/time_entries/{te['id']}/split", headers=member,
                        json={"at": "2026-09-22T09:20:00Z"}).json()
     assert a["duration"] == 1200 and b["duration"] == 2400
@@ -622,19 +642,90 @@ def test_favorites(client, member):
 
 
 # ----------------------------------------------------------------------------- added parity features
-def test_required_fields_enforced_on_completion(client, admin, member):
+def test_required_fields_enforced_on_completion(client, admin, member, store):
     client.put(W, headers=admin, json={"required_fields": ["project"]})
-    r = client.post(f"{W}/time_entries", headers=member, json={"start": "2026-09-02T09:00:00Z", "duration": 60})
-    assert r.status_code == 400 and "Project" in r.json()
-    run = client.post(f"{W}/time_entries", headers=member, json={"start": iso(now()), "duration": -1}).json()  # timers may start
+    run = client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": iso(now()), "duration": -1}).json()
+    store.put("time_entries", {**store.get("time_entries", run["id"]), "project_id": None})
     assert client.patch(f"{W}/time_entries/{run['id']}/stop", headers=member).status_code == 400
     client.put(f"{W}/time_entries/{run['id']}", headers=member, json={"project_id": 150000421})
     assert client.patch(f"{W}/time_entries/{run['id']}/stop", headers=member).status_code == 200
     assert client.get("/tt/v1/session", headers=member).json()["workspaces"][0]["required_fields"] == ["project"]
 
 
+@pytest.mark.parametrize("duration", [-1, 1800])
+@pytest.mark.parametrize("project_fields", [{}, {"project_id": None}, {"pid": 0}])
+def test_project_required_before_creating_entry(client, member, store, duration, project_fields):
+    before = len(store.list("time_entries"))
+    body = {"start": iso(now()), "duration": duration, **project_fields}
+    response = client.post(f"{W}/time_entries", headers=member, json=body)
+    assert response.status_code == 400
+    assert response.json() == "Not recorded. Choose a project and try again."
+    assert len(store.list("time_entries")) == before
+
+
+def test_legacy_entry_can_be_edited_and_split_but_assigned_project_cannot_be_removed(client, member, store):
+    root = f"{W}/time_entries"
+    response = client.post(root, headers=member, json={
+        "start": "2026-09-02T09:00:00Z", "duration": 1800, "project_id": 150000421,
+    })
+    entry_id = response.raise_for_status().json()["id"]
+    path = f"{root}/{entry_id}"
+    assert client.put(path, headers=member, json={"pid": None}).status_code == 400
+    assert client.get(path, headers=member).json()["project_id"] == 150000421
+    row = store.get("time_entries", entry_id)
+    store.put("time_entries", {**row, "project_id": None})
+    edited = client.put(path, headers=member, json={"description": "Historical", "project_id": None})
+    assert edited.raise_for_status().json()["description"] == "Historical"
+    split = client.post(f"/tt/v1/workspaces/{WID}/time_entries/{entry_id}/split", headers=member,
+                        json={"at": "2026-09-02T09:10:00Z"}).raise_for_status().json()
+    assert sum(entry["duration"] for entry in split) == 1800
+    assert all(entry["project_id"] is None for entry in split)
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_legacy_running_split_and_duplicate_validate_new_project_first(client, member, store, required):
+    if required:
+        store.put("workspaces", {**store.get("workspaces", WID), "required_fields": ["project"]})
+    entry = client.post(f"{W}/time_entries", headers=member, json={
+        "start": iso(now() - timedelta(minutes=45)), "duration": -1, "project_id": 150000421,
+    }).raise_for_status().json()
+    original = {**store.get("time_entries", entry["id"]), "project_id": None}
+    store.put("time_entries", original)
+    base = f"/tt/v1/workspaces/{WID}/time_entries/{entry['id']}"
+    at = iso(now() - timedelta(minutes=20))
+    for action in ("split", "duplicate"):
+        for bad in ({}, {"project_id": 9877}, {"project_id": 200000454}):
+            rejected = client.post(f"{base}/{action}", headers=member, json={"at": at, **bad})
+            assert rejected.status_code == (403 if bad.get("project_id") == 200000454 else 400)
+            assert store.get("time_entries", entry["id"]) == original
+    duplicate = client.post(f"{base}/duplicate", headers=member, json={"project_id": 150000421})
+    assert duplicate.raise_for_status().json()["project_id"] == 150000421
+    assert store.get("time_entries", entry["id"]) == original
+    first, second = client.post(f"{base}/split", headers=member,
+                                json={"at": at, "project_id": 150000421}).raise_for_status().json()
+    assert first["project_id"] == (150000421 if required else None) and first["stop"] == second["start"]
+    assert second["project_id"] == 150000421 and second["duration"] < 0
+
+
+def test_legacy_share_waits_for_sender_to_assign_project(client, member, india, store):
+    entry = client.post(f"{W}/time_entries", headers=member, json={
+        "start": "2026-09-02T09:00:00Z", "duration": 1200, "project_id": 150000421,
+        "shared_with_user_ids": [12100001],
+    }).raise_for_status().json()
+    store.put("time_entries", {**store.get("time_entries", entry["id"]), "project_id": None})
+    share = f"/tt/v1/workspaces/{WID}/time_entries/{entry['id']}/share"
+    assert client.post(share, headers=member, json={"user_ids": [12100001]}).status_code == 400
+    inv, = client.get("/tt/v1/me/entry_invitations", headers=india).json()
+    accept = f"/tt/v1/me/entry_invitations/{inv['id']}/accept"
+    unavailable = client.post(accept, headers=india)
+    assert unavailable.status_code == 400 and "sender" in unavailable.text
+    client.put(f"{W}/time_entries/{entry['id']}", headers=member, json={"project_id": 150000421}).raise_for_status()
+    copy = client.post(accept, headers=india).raise_for_status().json()["time_entry"]
+    assert copy["project_id"] == 150000421
+
+
 def test_shared_entry_invitation_flow(client, member, india):
-    te = client.post(f"{W}/time_entries", headers=member, json={"start": "2026-09-23T10:00:00Z", "duration": 1800,
+    te = client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": "2026-09-23T10:00:00Z", "duration": 1800,
                                                                 "description": "Client call", "shared_with_user_ids": [12100001]}).json()
     invs = client.get("/tt/v1/me/entry_invitations", headers=india).json()
     assert len(invs) == 1 and invs[0]["time_entry"]["id"] == te["id"] and invs[0]["sender_name"] == "Max Member"
@@ -659,7 +750,7 @@ def test_goals_progress(client, member):
 
 def test_sse_stream_pushes_changes(client, member):
     since = time.time() - 1
-    client.post(f"{W}/time_entries", headers=member, json={"start": iso(now()), "duration": -1, "description": "Live"})
+    client.post(f"{W}/time_entries", headers=member, json={"project_id": 150000421, "start": iso(now()), "duration": -1, "description": "Live"})
     with client.stream("GET", "/tt/v1/stream", params={"since": since, "max_seconds": 1}, headers=member) as r:
         body = "".join(chunk for chunk in r.iter_text())
     assert "event: time_entries" in body and '"Live"' in body
@@ -681,11 +772,11 @@ def test_review_fixes_groups_rounding_tags_csv(client, admin):
     client.put(f"{W}/groups/{g['id']}", headers=admin, json={"users": []})
     wu = {w["uid"]: w for w in client.get(f"{W}/workspace_users", headers=admin).json()}
     assert g["id"] not in wu[4100001]["group_ids"]
-    client.post(f"{W}/time_entries", headers=admin, json={"start": "2026-09-21T09:00:00Z", "duration": 400})
+    client.post(f"{W}/time_entries", headers=admin, json={"project_id": 150000421, "start": "2026-09-21T09:00:00Z", "duration": 400})
     rows = client.post(f"/reports/api/v3/workspace/{WID}/search/time_entries", headers=admin, json={
         "start_date": "2026-09-21", "end_date": "2026-09-21", "rounding": 0, "rounding_minutes": 15}).json()
     assert rows[0]["time_entries"][0]["seconds"] == 0  # 6m40s rounds to nearest 15 min = 0
-    client.post(f"{W}/time_entries", headers=admin, json={"start": "2026-09-22T09:00:00Z", "duration": 600, "tags": ["a", "b"]})
+    client.post(f"{W}/time_entries", headers=admin, json={"project_id": 150000421, "start": "2026-09-22T09:00:00Z", "duration": 600, "tags": ["a", "b"]})
     res = client.post(f"/reports/api/v3/workspace/{WID}/summary/time_entries", headers=admin, json={
         "start_date": "2026-09-22", "end_date": "2026-09-22", "grouping": "tags"}).json()
     assert len(res["groups"]) == 2 and all(sum(s["seconds"] for s in gr["sub_groups"]) == 600 for gr in res["groups"])

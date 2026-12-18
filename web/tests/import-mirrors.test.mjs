@@ -143,6 +143,7 @@ test('Undo preserves an intentional Duplicate when restoring it beside an import
   try {
     let body;
     globalThis.fetch = async (_url, opts) => {
+      assert.equal(_url.split('?')[0], '/api/v9/workspaces/' + native.workspace_id + '/offline-replay/v1');
       body = JSON.parse(opts.body);
       return new Response(JSON.stringify({ ...native, id: native.id + 2 }),
         { status: 200, headers: { 'Content-Type': 'application/json' } });

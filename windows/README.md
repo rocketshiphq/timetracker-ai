@@ -49,6 +49,8 @@ Plain `http://` server URLs are accepted only for `localhost` / `127.0.0.1`; eve
 node scripts/smoke.js --api http://127.0.0.1:8811 --token demo-member-token-000000000000000 [--shots ../docs/screenshots] [--plaintext]
 ```
 
+For an installed Windows check, quit Time Tracker first and append `--installed "C:\absolute\path\to\Time Tracker.exe"` to the smoke command. Use the installed executable, not the setup program. The test checks the packaged version against `package.json`. When prompted, confirm the local demo server in the app within 90 seconds.
+
 It launches Electron with a throw-away user-data directory, drives the real UI (connect with a wrong then the right token, start/stop, manual entry, edit, delete, live update from another client, offline queue + replay + `_base` merge through a proxy it switches off and on, `timetracker://connect` link via a second launch, settings), confirms every result through the API, and writes `windows-*.png` screenshots (demo data only). Pass `--plaintext` only if macOS blocks `safeStorage` (sets `TT_DEV_PLAINTEXT_TOKEN=1`, dev builds only). Start from a fresh backend: leftover running entries change what the UI shows.
 
 Dev-only environment variables: `TT_USER_DATA` (user-data dir), `TT_TEST_AUTOCONFIRM=1` (skip the confirm dialog for connect links, ignored in packaged builds), `TT_DEV_PLAINTEXT_TOKEN=1`, `TT_UPDATE_URL` (override the update feed).

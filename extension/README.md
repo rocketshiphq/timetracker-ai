@@ -55,8 +55,8 @@ The default server comes from `lib/organization.js` (`apiBaseURL`, `webBaseURL`,
   queued in `chrome.storage.local`, applied optimistically (the popup shows an offline notice and the queued entries) and
   replayed in order when the network is back (popup open, `online` event, or the next minute tick). A start followed by a stop
   (or edits) made offline is folded into a single completed entry. Edits are sent as partial PUTs with `_base` (the values the
-  server last had for the changed fields) for the per-field merge in `docs/API.md`. Operations the server rejects on replay are
-  dropped and recorded in `queueErrors`.
+  server last had for the changed fields) for the per-field merge in `docs/API.md`. A rejected draft that needs correction stays
+  queued in its saved workspace. Edit the draft to resume sync. Other rejected operations are recorded in `queueErrors`.
 - Stopping an entry that the workspace rejects with HTTP 400 (required fields, usually a project) shows the server's message
   in the popup and opens the project picker; pick a project and press Stop again. The keyboard shortcut and page buttons
   surface the same message.

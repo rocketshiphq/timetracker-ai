@@ -352,13 +352,13 @@ async def import_csv(wid: int, request: Request, dry_run: bool = False, store: S
                 h, m, s = (int(x) for x in row["Duration"].split(":"))
                 stop = start + timedelta(hours=h, minutes=m, seconds=s)
             pname = (row.get("Project") or "").strip()
-            pid = None
-            if pname:
-                p = projects.get(pname.lower())
-                if not p and not dry_run:
-                    p = domain.create_project(store, wid, user, {"name": pname})
-                    projects[pname.lower()] = p
-                pid = p["id"] if p else None
+            if not pname:
+                raise ApiError(400, domain.PROJECT_REQUIRED_MESSAGE)
+            p = projects.get(pname.lower())
+            if not p and not dry_run:
+                p = domain.create_project(store, wid, user, {"name": pname})
+                projects[pname.lower()] = p
+            pid = p["id"] if p else None
             body = {"start": start.isoformat(), "stop": stop.isoformat(), "description": row.get("Description") or "",
                     "project_id": pid, "billable": (row.get("Billable") or "").lower() in ("yes", "true", "1"),
                     "tags": [t.strip() for t in (row.get("Tags") or "").split(",") if t.strip()],
@@ -680,10 +680,19 @@ async def split_entry(wid: int, te_id: int, request: Request, store: Store = Dep
     domain.assert_unlocked(store, ws, te["user_id"], at)
     version = timestamp.timestamp()
     first = {**te, "stop_ts": at, "duration": at - te["start_ts"], "running": False, "at_ts": version}
-    domain.assert_required_fields(ws, first)
     # Only the original retains its import identity and any invitations.
     second = {key: te.get(key) for key in ("workspace_id", "user_id", "description", "project_id",
                                             "task_id", "billable", "tag_ids", "duronly")}
+    # A completed historical split redistributes already-recorded time. A new
+    # running segment must have a project before either row can be changed.
+    if te["running"] and not second.get("project_id"):
+        second["project_id"] = domain._canonical_references(b).get("project_id")
+        if not second["project_id"]:
+            raise ApiError(400, domain.PROJECT_REQUIRED_MESSAGE)
+        domain.validate_references(store, wid, user, second)
+        if "project" in (ws.get("required_fields") or []):
+            first["project_id"] = second["project_id"]
+    domain.assert_required_fields(ws, first)
     second.update(id=store.next_id(), start_ts=at, stop_ts=te["stop_ts"], running=te["running"],
                   duration=-at if te["running"] else end - at, at_ts=version, created_ts=version,
                   source="timetracker", created_with="split", toggl_id=None, deleted_ts=None)
@@ -701,8 +710,9 @@ async def duplicate_entry(wid: int, te_id: int, request: Request, store: Store =
     te = domain.get_entry(store, wid, user, te_id)
     start = parse_dt(b["start"]) if b.get("start") else from_ts(te["start_ts"])
     dur = te["duration"] if not te.get("running") else ts(now()) - te["start_ts"]
+    project_id = te.get("project_id") or domain._canonical_references(b).get("project_id")
     new = domain.create_time_entry(store, wid, user, {
-        "start": iso(start), "duration": dur, "description": te.get("description"), "project_id": te.get("project_id"),
+        "start": iso(start), "duration": dur, "description": te.get("description"), "project_id": project_id,
         "task_id": te.get("task_id"), "billable": b.get("billable", te.get("billable")), "tag_ids": te.get("tag_ids"),
         "user_id": te["user_id"], "created_with": "duplicate"})
     return domain.ser_time_entry(new)
@@ -1135,7 +1145,7 @@ def _slack_verify(request: Request, raw: bytes) -> None:
 
 @slack.post("/command")
 async def slack_command(request: Request, store: Store = Depends(store_dep)):
-    """/timer start <description> [@project] | stop [id] | status | today | link <api_token>"""
+    """/timer start <description> @project | stop [id] | status | today | link <api_token>"""
     from html import escape
     from urllib.parse import parse_qs
     raw = await request.body()
@@ -1157,15 +1167,21 @@ async def slack_command(request: Request, store: Store = Depends(store_dep)):
         return {"response_type": "ephemeral", "text": "Run `/timer link <your API token>` first (Time Tracker > Profile)."}
     wid = user.get("default_workspace_id")
     if cmd == "start":
-        pid = None
-        if "@" in rest:
-            rest, _, pname = rest.partition("@")
-            for p in store.list("projects", workspace_id=wid):
-                if p["name"].lower().startswith(pname.strip().lower()):
-                    pid = p["id"]
-                    break
-        te = domain.create_time_entry(store, wid, user, {"start": iso(now()), "duration": -1, "description": rest.strip(),
-                                                         "project_id": pid, "created_with": "slack"})
+        description, separator, pname = rest.rpartition("@")
+        query = pname.strip().casefold() if separator else ""
+        if query:
+            visible = domain.visible_project_ids(store, wid, user)
+            projects = [p for p in store.list("projects", workspace_id=wid)
+                        if p.get("active", True) and not p.get("server_deleted_at") and not p.get("template")
+                        and (visible is None or p["id"] in visible) and p["name"].casefold().startswith(query)]
+            exact = [p for p in projects if p["name"].casefold() == query]
+            matches = exact or projects
+        else:
+            matches = []
+        if len(matches) != 1:
+            return {"response_type": "ephemeral", "text": "Not recorded. Use `/timer start <description> @project` with a unique project name."}
+        te = domain.create_time_entry(store, wid, user, {"start": iso(now()), "duration": -1, "description": description.strip(),
+                                                         "project_id": matches[0]["id"], "created_with": "slack"})
         return {"response_type": "ephemeral", "text": f"Started: {te['description'] or '(no description)'}"}
     timers = domain.running_entries(store, user["id"])
     commands = "\n".join(

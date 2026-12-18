@@ -157,7 +157,7 @@ def test_company_signin_restores_history_as_regular_recorder(imported_member, cl
     assert store.list("time_entries", user_id=UID) == history
     path = f"/api/v9/workspaces/{WID}/time_entries"
     response = client.post(path, headers={"X-TimeTracker-Actor": signed_actor(path, email=alias, method="POST")},
-                           json={"description": "Work", "start": "2026-12-01T10:00:00Z", "duration": 60})
+                           json={"description": "Work", "start": "2026-12-01T10:00:00Z", "duration": 60, "project_id": 150000421})
     assert response.is_success and response.json()["user_id"] == UID
 
 
@@ -166,7 +166,7 @@ def test_new_company_identity_can_record_without_invitation(client, store, monke
     path = f"/api/v9/workspaces/{WID}/time_entries"
     email = "new@example.com"
     response = client.post(path, headers={"X-TimeTracker-Actor": signed_actor(path, email=email, method="POST")},
-                           json={"description": "First entry", "start": "2026-12-01T10:00:00Z", "duration": 60})
+                           json={"description": "First entry", "start": "2026-12-01T10:00:00Z", "duration": 60, "project_id": 150000421})
     assert response.is_success
     user, = store.list("users", email=email)
     member, = store.list("workspace_users", uid=user["id"])

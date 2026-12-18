@@ -3,6 +3,7 @@ import { h, toast, toastError } from './ui.js';
 import { state, on, localStorageGet, localStorageSet } from './state.js';
 import { startTimer, stopTimer } from './data.js';
 import { newPomodoro, remainingMs, isPhaseOver, formatRemaining, phaseMessage } from './pomodoro.js';
+import { chooseRecordingProject } from './components.js';
 
 let pomo = null; // {phase, startedAt, focusMs, breakMs, cycles, entryId?}
 let el = null, label = null, btn = null, skip = null;
@@ -21,8 +22,12 @@ function notify(msg) {
 async function startFocus() {
   if (changingPhase) return;
   changingPhase = true;
-  pomo = newPomodoro(state.prefs, Date.now());
-  try { pomo.entryId = (await startTimer({ description: 'Focus' })).id; }
+  try {
+    const project_id = await chooseRecordingProject('Start focus');
+    if (!project_id) return;
+    const entry = await startTimer({ description: 'Focus', project_id });
+    pomo = { ...newPomodoro(state.prefs, Date.parse(entry.start)), entryId: entry.id, project_id };
+  }
   catch (e) { toastError(e); pomo = null; }
   finally { changingPhase = false; }
   save();
@@ -38,7 +43,9 @@ async function endPhase(auto = true) {
     const next = { ...pomo, phase: was === 'focus' ? 'break' : 'focus', startedAt: Date.now(), cycles: was === 'focus' ? pomo.cycles + 1 : pomo.cycles, entryId: null };
     notify(phaseMessage(next));
     pomo = was === 'focus' ? next : null;
-    if (pomo && state.prefs.pomodoro_track_breaks) pomo.entryId = (await startTimer({ description: 'Break' })).id;
+    if (pomo?.project_id && state.prefs.pomodoro_track_breaks) {
+      pomo.entryId = (await startTimer({ description: 'Break', project_id: pomo.project_id, billable: false })).id;
+    }
   } catch (e) {
     toastError(e);
     pomo = null;

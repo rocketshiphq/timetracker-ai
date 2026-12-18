@@ -7,7 +7,7 @@ import { buildGrid, newEntryStart, cellAction } from './timesheet.js';
 import { parseDuration, formatDuration } from './duration.js';
 import { startOfDayMs, addDays, weekdayShort, dowOfKey, parseDayKey } from './time.js';
 import { fmtDur, todayKey } from './fmt.js';
-import { projectChip, openProjectPicker } from './components.js';
+import { chooseRecordingProject, projectChip, openProjectPicker } from './components.js';
 import { deleteWithUndo } from './editors.js';
 import { iso } from './data.js';
 
@@ -51,7 +51,9 @@ export function createTimesheetView(container, getRange) {
         if (act.op === 'create') {
           const dayEntries = entries.filter((e) => startMs(e) >= startOfDayMs(day, state.tz) && startMs(e) < startOfDayMs(addDays(day, 1), state.tz));
           const s = newEntryStart(day, dayEntries, state.tz);
-          await createEntry({ description: row.description, project_id: row.project_id, task_id: row.task_id }, s, s + act.seconds * 1000);
+          const project_id = row.project_id || await chooseRecordingProject('Add time entry');
+          if (!project_id) { render(); return; }
+          await createEntry({ description: row.description, project_id, task_id: row.task_id }, s, s + act.seconds * 1000);
         } else if (act.op === 'update') {
           const e = c.entries[0];
           await updateEntry(e.id, { start: e.start, stop: iso(startMs(e) + act.seconds * 1000) });
@@ -65,11 +67,11 @@ export function createTimesheetView(container, getRange) {
   function addRow() {
     const desc = h('input.input.input-sm', { type: 'text', placeholder: 'Description (optional)', 'aria-label': 'New row description', value: draft.description });
     const pbtn = h('span');
-    const drawP = () => pbtn.replaceChildren(projectChip({ project_id: draft.project_id }, { clickable: true, onclick: (ev) => openProjectPicker(ev.currentTarget, { selectedId: draft.project_id, onPick: (p) => { draft.project_id = p.project_id; draft.task_id = p.task_id; drawP(); } }) }));
+    const drawP = () => pbtn.replaceChildren(projectChip({ project_id: draft.project_id }, { clickable: true, onclick: (ev) => openProjectPicker(ev.currentTarget, { selectedId: draft.project_id, allowNone: false, onPick: (p) => { draft.project_id = p.project_id; draft.task_id = p.task_id; drawP(); } }) }));
     drawP();
     return h('div.row', { style: { padding: '8px' } }, pbtn, h('div.grow', desc),
       h('button.btn.btn-sm', { type: 'button', onclick: () => {
-        if (!draft.project_id && !desc.value.trim()) { toast('Choose a project or enter a description', { kind: 'error' }); return; }
+        if (!draft.project_id) { toast('Choose a project', { kind: 'error' }); return; }
         extra.push({ project_id: draft.project_id, task_id: draft.task_id, description: desc.value.trim() });
         draft.description = ''; render();
       } }, icon('plus', 14), 'Add row'));
