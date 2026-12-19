@@ -1,4 +1,5 @@
 import importlib.util
+import re
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("export", Path(__file__).resolve().parents[1] / "export-open-source.py")
@@ -42,3 +43,24 @@ def test_private_edition_blocks_are_removed_and_markers_must_balance():
         except ValueError:
             continue
         raise AssertionError(broken)
+
+
+def test_public_android_ci_installs_sdk_without_obsolete_tools():
+    root = Path(__file__).resolve().parents[2]
+    workflow_path = ".github/workflows/open-source-ci.yml"
+    assert export.included(workflow_path)
+    workflow = (root / workflow_path).read_text()
+    android_job = workflow.split("\n  android:", 1)[1]
+    setup = re.search(
+        r'- uses: android-actions/setup-android@[a-f0-9]{40}[^\n]*\n'
+        r'\s+with:\n\s+packages: "([^"]+)"',
+        android_job,
+    )
+    assert setup, "Pin Android SDK setup and override its obsolete package defaults"
+    compile_sdk = re.search(
+        r"\bcompileSdk\s*=\s*(\d+)", (root / "android/app/build.gradle.kts").read_text()
+    ).group(1)
+    assert set(setup.group(1).split()) == {
+        "platform-tools", f"platforms;android-{compile_sdk}", f"build-tools;{compile_sdk}.0.0",
+    }
+    assert android_job.index("testDebugUnitTest") > setup.end()
