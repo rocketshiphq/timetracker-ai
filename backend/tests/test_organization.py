@@ -29,7 +29,7 @@ def test_file_values_apply_and_environment_wins(tmp_path, monkeypatch):
 
 
 def test_company_sign_in_is_closed_without_a_domain(client, monkeypatch):
-    monkeypatch.setattr(auth, "settings", replace(auth.settings, mode="web", allowed_domain="", dev_user_email="admin@example.com", dev_auth_enabled=False))
+    monkeypatch.setattr(auth, "settings", replace(auth.settings, mode="web", allowed_domain="", dev_user_email="admin@example.com", dev_auth_enabled=True))
     assert client.get("/tt/v1/session").status_code == 403
 
 

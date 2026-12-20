@@ -601,6 +601,7 @@ def test_invitation_accepted_on_first_google_signin(client, admin, store, monkey
     monkeypatch.setattr(settings, "mode", "web", raising=False) if False else None
     object.__setattr__(settings, "mode", "web")
     object.__setattr__(settings, "dev_user_email", "new.hire@example.com")
+    object.__setattr__(settings, "dev_auth_enabled", True)
     try:
         me = client.get("/tt/v1/session").json()
         assert me["user"]["email"] == "new.hire@example.com" and me["workspaces"][0]["id"] == WID
@@ -609,6 +610,7 @@ def test_invitation_accepted_on_first_google_signin(client, admin, store, monkey
     finally:
         object.__setattr__(settings, "mode", "api")
         object.__setattr__(settings, "dev_user_email", "")
+        object.__setattr__(settings, "dev_auth_enabled", False)
 
 
 def test_token_rotation_and_revocation(client, member, store):
