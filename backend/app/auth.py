@@ -291,7 +291,7 @@ def _iap_email(request: Request) -> str | None:
         except Exception:
             return None
         return claims.get("email")
-    if settings.dev_user_email:
+    if settings.dev_auth_enabled and settings.dev_user_email:
         return settings.dev_user_email
     return None
 
