@@ -605,6 +605,9 @@ def test_invitation_accepted_on_first_google_signin(client, admin, store, monkey
     try:
         me = client.get("/tt/v1/session").json()
         assert me["user"]["email"] == "new.hire@example.com" and me["workspaces"][0]["id"] == WID
+        object.__setattr__(settings, "dev_auth_enabled", False)
+        assert client.get("/tt/v1/session").status_code == 403
+        object.__setattr__(settings, "dev_auth_enabled", True)
         object.__setattr__(settings, "dev_user_email", "outsider@gmail.com")
         assert client.get("/tt/v1/session").status_code == 403
     finally:
