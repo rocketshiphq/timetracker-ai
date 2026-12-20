@@ -6,7 +6,7 @@ The web app is the browser client for the Time Tracker backend. It doubles as th
 
 ```
 cd backend
-TT_STORE=memory TT_SEED=demo TT_MODE=web TT_ORGANIZATION_FILE=tests/organization.json TT_DEV_USER_EMAIL=admin@example.com \
+TT_STORE=memory TT_SEED=demo TT_MODE=web TT_ORGANIZATION_FILE=tests/organization.json TT_DEV_USER_EMAIL=admin@example.com TT_DEV_AUTH_ENABLED=true \
   ../.venv/bin/uvicorn app.main:app --port 8765
 # open http://localhost:8765/   (member@... for the non-admin view, india@... for an IST user)
 ```

@@ -5,7 +5,7 @@
   Tokens are per user; only their SHA-256 is stored.
 * Web service (TT_MODE=web) sits behind Google Identity-Aware Proxy restricted
   to the company domain. The signed IAP JWT is verified and mapped to the user
-  by email. Local development can set TT_DEV_USER_EMAIL instead.
+  by email. Local development requires TT_DEV_AUTH_ENABLED and TT_DEV_USER_EMAIL.
 """
 from __future__ import annotations
 
@@ -291,7 +291,7 @@ def _iap_email(request: Request) -> str | None:
         except Exception:
             return None
         return claims.get("email")
-    if settings.dev_user_email:
+    if settings.dev_auth_enabled and settings.dev_user_email:
         return settings.dev_user_email
     return None
 

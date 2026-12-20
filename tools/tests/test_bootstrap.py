@@ -24,7 +24,7 @@ def test_bootstrap_creates_a_workspace_the_admin_and_colleagues_can_use(monkeypa
             "created": False, "workspace_id": first["workspace_id"]}
         client = TestClient(main.app)
         for email, admin in (("owner@example.com", True), ("colleague@example.com", False)):
-            monkeypatch.setattr(auth, "settings", replace(auth.settings, mode="web", dev_user_email=email))
+            monkeypatch.setattr(auth, "settings", replace(auth.settings, mode="web", dev_user_email=email, dev_auth_enabled=True))
             session = client.get("/tt/v1/session").json()
             assert session["workspaces"][0]["id"] == first["workspace_id"]
             assert session["workspaces"][0]["admin"] is admin
