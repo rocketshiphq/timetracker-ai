@@ -13,7 +13,6 @@ import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
-import java.time.Instant
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModelTest {
@@ -24,11 +23,7 @@ class MainViewModelTest {
     @After fun tearDown() { Dispatchers.resetMain() }
 
     private fun vm() = MainViewModel(
-        // Keep the October 20 fake entry inside the repository's rolling history window.
-        TimeRepository(
-            MemoryStore(), creds, { _, _ -> api }, CoroutineScope(Job() + UnconfinedTestDispatcher()),
-            clock = { Instant.parse("2026-10-21T10:00:00Z") }, autoFlush = false,
-        ),
+        TimeRepository(MemoryStore(), creds, { _, _ -> api }, CoroutineScope(Job() + UnconfinedTestDispatcher()), autoFlush = false),
         "https://default.example.com",
     )
 

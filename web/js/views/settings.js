@@ -177,11 +177,28 @@ export async function mount(el, info) {
         showToken(deviceBox, 'Chrome extension token', r.api_token, 'Paste this token into the Chrome extension settings. Keep it private.')) }, 'Connect Chrome extension'),
       h('a.btn', { href: '/tt/v1/downloads/chrome-extension' }, 'Download Chrome extension')),
     deviceBox);
+  const base = state.session.api_base_url?.replace(/\/+$/, '');
+  const example = (title, command) => h('div', h('strong', title),
+    h('pre.mono', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, command),
+    h('button.btn.btn-sm', { type: 'button', onclick: () => copyText(command) }, icon('copy', 14), 'Copy command'));
+  const curl = 'curl -fsS -u "$TIMETRACKER_API_TOKEN:api_token"';
+  const day = todayKey();
+  const scriptHelp = base ? [
+    h('p', 'Send scripts directly to ', h('code.mono', { style: { overflowWrap: 'anywhere' } }, base),
+      '. The dashboard URL requires a browser sign-in.'),
+    h('p', 'Use HTTP Basic authentication with your token as the username and ', h('code', 'api_token'), ' as the password.'),
+    h('details', h('summary', 'Show curl examples'),
+      h('p', 'Store your token in the TIMETRACKER_API_TOKEN environment variable. Keep it out of URLs and shared logs.'),
+      example('Check access (200 means success)', `${curl} -o /dev/null -w '%{http_code}' '${base}/api/v9/me'`),
+      example('Read completed time entries', `${curl} -i -H 'Content-Type: application/json' -d '{"start_date":"${day}","end_date":"${day}"}' '${base}/reports/api/v3/workspace/${state.wid}/search/time_entries'`),
+      h('p.hint', 'Both dates are inclusive. To filter, add "project_ids":[123] or "client_ids":[456] to the JSON using your own IDs.'),
+      h('p.hint', 'For each next page, send the X-Next-Row-Number response header value as first_row_number. Stop when the header is absent.')),
+  ] : h('p', 'Ask your administrator to configure the direct API URL before using a script.');
   const integrations = h('section.card', h('h2', 'API access'),
     h('p', 'Create a personal token for scripts. Copy it when it appears. Creating another script token revokes the previous one.'),
     h('button.btn', { type: 'button', onclick: () => issue('scripts', (r) =>
-      showToken(tokenBox, 'API token', r.api_token, `Use it with HTTP Basic auth: token as username and the word api_token as password, against ${state.session.api_base_url || 'the API service URL'}.`), true) }, 'Create API token'),
-    tokenBox, tokens);
+      showToken(tokenBox, 'API token', r.api_token, 'Keep this token private. You can only copy it now.'), true) }, 'Create API token'),
+    tokenBox, tokens, scriptHelp);
   loadTokens();
 
   el.replaceChildren(h('div.page-head', h('h1', 'Settings')),

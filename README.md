@@ -34,7 +34,7 @@ server and automatic updates are off.
 ```sh
 python3.12 -m venv .venv && .venv/bin/pip install -r backend/requirements-dev.txt
 cd backend && TT_ORGANIZATION_FILE=tests/organization.json TT_STORE=memory TT_SEED=demo TT_MODE=web \
-  TT_DEV_USER_EMAIL=admin@example.com TT_DEV_AUTH_ENABLED=true ../.venv/bin/uvicorn app.main:app --port 8765
+  TT_DEV_USER_EMAIL=admin@example.com ../.venv/bin/uvicorn app.main:app --port 8765
 # http://localhost:8765 (demo data; member@example.com shows the non-admin view)
 ```
 

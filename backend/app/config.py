@@ -29,7 +29,6 @@ class Settings:
     # (only for local dev where TT_DEV_USER_EMAIL is used instead).
     iap_audience: str = field(default_factory=lambda: os.environ.get("TT_IAP_AUDIENCE", ""))
     dev_user_email: str = field(default_factory=lambda: os.environ.get("TT_DEV_USER_EMAIL", ""))
-    dev_auth_enabled: bool = field(default_factory=lambda: _bool("TT_DEV_AUTH_ENABLED", False))
     default_workspace_id: int = field(default_factory=lambda: int(
         os.environ.get("TT_DEFAULT_WORKSPACE_ID") or org.value("defaultWorkspaceId", 1100001)))
     default_timezone: str = field(default_factory=lambda: os.environ.get("TT_DEFAULT_TIMEZONE") or org.value("defaultTimezone", "UTC"))
