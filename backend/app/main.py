@@ -11,6 +11,7 @@ import hashlib
 import html
 import json
 import logging
+import mimetypes
 import os
 import re
 from asyncio import get_running_loop
@@ -184,6 +185,9 @@ def chrome_extension(store: Store = Depends(store_dep), user: dict = Depends(use
 
 
 if _static.is_dir():
+    # Python 3.12 slim can lack a system MIME database. The portal checks
+    # the font type before serving the file to the browser.
+    mimetypes.add_type("font/woff2", ".woff2")
     # A content-addressed path keeps HTML, CSS and the whole relative-import
     # graph on the same release, even when the browser has older module bytes.
     fingerprint = hashlib.sha256()

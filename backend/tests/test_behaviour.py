@@ -856,5 +856,11 @@ def test_web_shell_versions_css_and_relative_script_imports(client):
         release = client.get(f'/static/{version}/{file}')
         assert release.status_code == 200
         assert release.content == client.get(f'/static/{file}').content
+    for prefix in (f"/static/{version}", "/static"):
+        path = f"{prefix}/fonts/open-sans-400-700-latin.woff2"
+        font = client.get(path)
+        assert font.status_code == 200 and font.content.startswith(b"wOF2")
+        assert font.headers["content-type"] == "font/woff2"
+        assert client.head(path).headers["content-type"] == "font/woff2"
     assert f'/static/{version}/css/tracker.css' in shell.text
     assert client.get(f'/sw.js?assets={version}').headers['cache-control'] == 'no-cache'
