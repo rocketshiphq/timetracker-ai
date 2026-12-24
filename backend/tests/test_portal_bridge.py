@@ -3,6 +3,7 @@ from dataclasses import replace
 import hashlib
 import hmac
 import json
+import re
 import time
 
 from app import auth
@@ -65,7 +66,16 @@ def test_web_shell_and_manifest_can_follow_each_proxy_mount(client, monkeypatch)
         headers = {"X-TimeTracker-Web-Prefix": prefix}
         document = client.get("/app/reports", headers=headers)
         assert f'content="{prefix}" name="tt-base-path"' in document.text
-        assert f'{prefix}/static/' in document.text
+        root = re.search(r'<script type="module" src="([^"]+)/js/app\.js">', document.text).group(1)
+        assert re.fullmatch(rf"{prefix}/static/[a-f0-9]{{16}}", root)
+        hints = re.findall(r'<link rel="modulepreload" href="([^"]+)">', document.text)
+        assert f"{root}/js/views/tracker.js" in hints and f"{root}/js/state.js" in hints
+        assert len(hints) == len(set(hints))
+        for href in hints:
+            assert href.startswith(root + "/js/") and href.endswith(".js")
+            assert client.get(href.removeprefix(prefix)).status_code == 200
+        assert f'<link rel="stylesheet" href="{prefix}/static/fonts/fonts.css">' in document.text
+        assert b"@import" not in client.get("/static/css/app.css").content
         assert client.get("/manifest.webmanifest", headers=headers).json()["scope"] == prefix + "/"
     document = client.get("/", headers={"X-TimeTracker-Web-Prefix": "//elsewhere.example"})
     assert 'content="/time-tracker" name="tt-base-path"' in document.text

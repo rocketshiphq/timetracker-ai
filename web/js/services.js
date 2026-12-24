@@ -63,27 +63,45 @@ export function startServices(opening = Promise.resolve()) {
 }
 
 // ---------------------------------------------------------------------------------- live stream
-let es = null, lastId = null, retry = null;
-function startStream() {
+export function startStream() {
   if (typeof EventSource === 'undefined') return;
-  const connect = () => {
+  // Keep the cursor even if a tab was hidden before receiving its first event.
+  let since = Date.now() / 1000 - 10;
+  let active = null, retry = null;
+  function pause() {
     clearTimeout(retry);
-    if (es) { es.close(); es = null; }
+    active?.close();
+    active = null;
+    state.streamOpen = false;
+  }
+  function connect() {
+    clearTimeout(retry);
+    if (active || document.hidden || navigator.onLine === false) return;
     if (!state.online) { retry = setTimeout(connect, 10000); return; }
-    const since = lastId || (Date.now() / 1000 - 10);
-    es = new EventSource(appPath(`/tt/v1/stream?since=${encodeURIComponent(since)}`));
-    es.addEventListener('open', () => { state.streamOpen = true; });
-    es.addEventListener('time_entries', (ev) => {
-      if (ev.lastEventId) lastId = ev.lastEventId;
-      try { applyRemote(JSON.parse(ev.data)); emit('stream'); } catch (e) { console.error(e); }
+    const source = new EventSource(appPath(`/tt/v1/stream?since=${encodeURIComponent(since)}`));
+    active = source;
+    source.addEventListener('open', () => {
+      if (active === source) state.streamOpen = true;
     });
-    es.addEventListener('error', () => {
-      // the server ends each connection after ~10 minutes; reconnect with the last id, polling covers the gap
-      state.streamOpen = false;
-      if (es) { es.close(); es = null; }
+    source.addEventListener('time_entries', (ev) => {
+      if (active !== source) return;
+      try {
+        applyRemote(JSON.parse(ev.data));
+        if (ev.lastEventId) since = ev.lastEventId;
+        emit('stream');
+      } catch (e) { console.error(e); }
+    });
+    source.addEventListener('error', () => {
+      // Late events from an old connection must never close a replacement.
+      if (active !== source) return;
+      pause();
       retry = setTimeout(connect, 5000);
     });
-  };
+  }
+  document.addEventListener('visibilitychange', () => document.hidden ? pause() : connect());
+  window.addEventListener('pagehide', pause);
+  window.addEventListener('pageshow', connect);
+  window.addEventListener('offline', pause);
+  window.addEventListener('online', connect);
   connect();
-  window.addEventListener('online', () => setTimeout(connect, 500));
 }

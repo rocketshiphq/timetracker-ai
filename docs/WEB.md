@@ -77,7 +77,7 @@ Timer start/stop (title and bar tick), `s`/`m`/`1`/`?`/`Ctrl+K` shortcuts, autoc
 
 ## Feature-parity additions
 
-- **Live updates:** `EventSource` on `/tt/v1/stream?since=`; changed entries (and deletions) are merged immediately. On error it reconnects after 5 s with the last event id; the 15 s `since` polling runs whenever the stream is not open.
+- **Live updates:** `EventSource` on `/tt/v1/stream?since=`; changed entries (and deletions) are merged immediately. Hidden tabs close the stream without stopping timers. Visible tabs resume from the last event ID and sync missed entries. If the connection fails, the tab retries after 5 s and polls every 15 s while visible and online.
 - **Shared entries:** "Share" in the calendar entry editor picks teammates and calls `.../time_entries/{id}/share`. Incoming invitations (`/tt/v1/me/entry_invitations`, refreshed every minute) appear as banners with Accept / Decline.
 - **Goals:** panel above the toolbar with progress bars (daily/weekly, at least/at most, optional projects, tags, billable); create and delete.
 - **Required fields:** Admin > Workspace settings has Project / Description / Tags / Task checkboxes (`required_fields`). The session's `required_fields` drives inline validation on stop and manual add (message `Fill out the required fields: ...`); other server 400s are shown as-is.

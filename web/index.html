@@ -12,10 +12,22 @@
   <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
   <link rel="icon" href="/static/icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
+  <link rel="stylesheet" href="/static/fonts/fonts.css">
   <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" href="/static/css/tracker.css">
   <link rel="stylesheet" href="/static/css/reports.css">
   <link rel="stylesheet" href="/static/css/admin.css">
+  <!-- The shell supplies the release fingerprint and mount for every module. -->
+  <link rel="modulepreload" href="/static/js/base.js">
+  <link rel="modulepreload" href="/static/js/state.js">
+  <link rel="modulepreload" href="/static/js/router.js">
+  <link rel="modulepreload" href="/static/js/ui.js">
+  <link rel="modulepreload" href="/static/js/queue.js">
+  <link rel="modulepreload" href="/static/js/api.js">
+  <link rel="modulepreload" href="/static/js/session-recovery.js">
+  <link rel="modulepreload" href="/static/js/views/tracker.js">
+  <link rel="modulepreload" href="/static/js/services.js">
+  <link rel="modulepreload" href="/static/js/data.js">
 </head>
 <body>
   <a class="skip" href="#view">Skip to content</a>
